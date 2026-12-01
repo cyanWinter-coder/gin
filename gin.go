@@ -384,27 +384,95 @@ func (engine *Engine) rebuild405Handlers() {
 	engine.allNoMethod = engine.combineHandlers(engine.noMethod)
 }
 
+// routeRegistration is one (method, path, handler chain) unit of a route
+// registration batch. A batch is validated and published atomically by
+// (*Engine).addRoutes.
+type routeRegistration struct {
+	method   string
+	path     string
+	handlers HandlersChain
+}
+
+// addRoute registers a single route. It is a one-item atomic batch: the
+// path is validated against the existing tree before any mutation, so a
+// conflict panic leaves the live tree untouched.
 func (engine *Engine) addRoute(method, path string, handlers HandlersChain) {
-	assert1(path[0] == '/', "path must begin with '/'")
-	assert1(method != "", "HTTP method can not be empty")
-	assert1(len(handlers) > 0, "there must be at least one handler")
+	engine.addRoutes(routeRegistration{method: method, path: path, handlers: handlers})
+}
 
-	debugPrintRoute(method, path, handlers)
+// addRoutes registers a batch of routes atomically.
+//
+// The batch goes through two phases:
+//
+//  1. Validation: every route is walked against the current live trees by
+//     (*node).validateRoute, a read-only dry run of the addRoute insertion
+//     logic. Batch-local duplicate (method, path) entries are rejected as
+//     well. No tree node is mutated in this phase, so any conflict or invalid
+//     pattern aborts the whole batch before a single route is published.
+//  2. Publish: only after every route validates, the routes are inserted with
+//     the regular addRoute algorithm. Validation guarantees these insertions
+//     cannot raise a conflict panic.
+//
+// This makes multi-method registrations such as Any and Match all-or-nothing
+// instead of leaving the methods registered before a mid-loop failure behind.
+//
+// Like the historical addRoute, this function is not concurrency-safe; routes
+// are expected to be registered during startup before the engine serves
+// traffic.
+func (engine *Engine) addRoutes(routes ...routeRegistration) {
+	for _, route := range routes {
+		assert1(route.path[0] == '/', "path must begin with '/'")
+		assert1(route.method != "", "HTTP method can not be empty")
+		assert1(len(route.handlers) > 0, "there must be at least one handler")
 
-	root := engine.trees.get(method)
-	if root == nil {
-		root = new(node)
-		root.fullPath = "/"
-		engine.trees = append(engine.trees, methodTree{method: method, root: root})
+		debugPrintRoute(route.method, route.path, route.handlers)
 	}
-	root.addRoute(path, handlers)
 
-	if paramsCount := countParams(path); paramsCount > engine.maxParams {
-		engine.maxParams = paramsCount
+	// Phase 1: validate the whole batch against the live trees.
+	type routeKey struct {
+		method string
+		path   string
+	}
+	seen := make(map[routeKey]struct{}, len(routes))
+	for _, route := range routes {
+		key := routeKey{method: route.method, path: route.path}
+		if _, duplicated := seen[key]; duplicated {
+			panic(routeConflictMessage(
+				"handlers are already registered for path '"+route.path+"'",
+				route.path, route.path, route.path,
+			))
+		}
+		seen[key] = struct{}{}
+
+		probe := engine.trees.get(route.method)
+		if probe == nil {
+			// No method tree yet: an empty root only performs the path
+			// pattern syntax checks.
+			probe = new(node)
+		}
+		probe.validateRoute(route.path)
 	}
 
-	if sectionsCount := countSections(path); sectionsCount > engine.maxSections {
-		engine.maxSections = sectionsCount
+	// Phase 2: publish the validated batch.
+	for _, route := range routes {
+		root := engine.trees.get(route.method)
+		if root == nil {
+			root = new(node)
+			root.fullPath = "/"
+			engine.trees = append(engine.trees, methodTree{method: route.method, root: root})
+		}
+		root.addRoute(route.path, route.handlers)
+	}
+
+	// Update the pooled-context sizing metadata from the committed paths.
+	for _, route := range routes {
+		if paramsCount := countParams(route.path); paramsCount > engine.maxParams {
+			engine.maxParams = paramsCount
+		}
+
+		if sectionsCount := countSections(route.path); sectionsCount > engine.maxSections {
+			engine.maxSections = sectionsCount
+		}
 	}
 }
 
