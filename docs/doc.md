@@ -865,13 +865,30 @@ Note that you need to set the corresponding binding tag on all fields you want t
 Also, Gin provides two sets of methods for binding:
 
 - **Type** - Must bind
-  - **Methods** - `Bind`, `BindJSON`, `BindXML`, `BindQuery`, `BindYAML`, `BindHeader`, `BindTOML`
+  - **Methods** - `Bind`, `BindJSON`, `BindStrictJSON`, `BindStrictForm`, `BindXML`, `BindQuery`, `BindYAML`, `BindHeader`, `BindTOML`
   - **Behavior** - These methods use `MustBindWith` under the hood. If there is a binding error, the request is aborted with `c.AbortWithError(400, err).SetType(ErrorTypeBind)`. This sets the response status code to 400 and the `Content-Type` header is set to `text/plain; charset=utf-8`. Note that if you try to set the response code after this, it will result in a warning `[GIN-debug] [WARNING] Headers were already written. Wanted to override status code 400 with 422`. If you wish to have greater control over the behavior, consider using the `ShouldBind` equivalent method.
 - **Type** - Should bind
-  - **Methods** - `ShouldBind`, `ShouldBindJSON`, `ShouldBindXML`, `ShouldBindQuery`, `ShouldBindYAML`, `ShouldBindHeader`, `ShouldBindTOML`,
+  - **Methods** - `ShouldBind`, `ShouldBindJSON`, `ShouldBindStrictJSON`, `ShouldBindStrictForm`, `ShouldBindXML`, `ShouldBindQuery`, `ShouldBindYAML`, `ShouldBindHeader`, `ShouldBindTOML`,
   - **Behavior** - These methods use `ShouldBindWith` under the hood. If there is a binding error, the error is returned and it is the developer's responsibility to handle the request and error appropriately.
 
 When using the Bind-method, Gin tries to infer the binder depending on the Content-Type header. If you are sure what you are binding, you can use `MustBindWith` or `ShouldBindWith`.
+
+Binding collects **all locatable field errors** in one pass instead of stopping at the first one. The returned error can be inspected with `errors.As` into `binding.FieldErrors`, a slice of `binding.FieldError` values carrying the field path (`Field`), the raw request key (`Key`), a kind (`Kind`: `unknown_field`, `invalid_value`, `validation`) and the original message (`Message`). A failed bind never commits the working value to the struct passed by the caller, so a handler that returns on the error never sees partially bound input.
+
+Unknown fields are ignored by default for form/query binding (and for JSON unless the strict JSON mode is enabled). Reject them either per request with the strict binders (`ShouldBindStrictJSON` / `ShouldBindStrictForm`, or `binding.StrictJSON` / `binding.StrictForm` with `ShouldBindWith`/`MustBindWith`), or process-wide with `gin.EnableJsonDecoderDisallowUnknownFields()` for JSON and `gin.EnableFormDisallowUnknownFields()` for form/query/multipart.
+
+```go
+var req CreateUserRequest
+if err := c.ShouldBindStrictJSON(&req); err != nil {
+	var fieldErrs binding.FieldErrors
+	if errors.As(err, &fieldErrs) {
+		c.JSON(http.StatusBadRequest, gin.H{"errors": fieldErrs})
+		return
+	}
+	c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	return
+}
+```
 
 You can also specify that specific fields are required. If a field is decorated with `binding:"required"` and has an empty value when binding, an error will be returned.
 

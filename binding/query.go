@@ -14,8 +14,5 @@ func (queryBinding) Name() string {
 
 func (queryBinding) Bind(req *http.Request, obj any) error {
 	values := req.URL.Query()
-	if err := mapForm(obj, values); err != nil {
-		return err
-	}
-	return validate(obj)
+	return bindFormValues(obj, values, EnableFormDisallowUnknownFields)
 }

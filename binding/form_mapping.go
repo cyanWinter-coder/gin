@@ -77,62 +77,22 @@ func (form formSource) TrySet(value reflect.Value, field reflect.StructField, ta
 }
 
 func mappingByPtr(ptr any, setter setter, tag string) error {
-	_, err := mapping(reflect.ValueOf(ptr), emptyField, setter, tag)
-	return err
+	c := newFieldCollector()
+	mappingCollect(reflect.ValueOf(ptr), emptyField, setter, tag, c)
+	return c.result()
 }
 
+// mapping walks a single value with the original fail-fast semantics and is
+// kept as the low-level entry used by direct callers and tests. The
+// collecting walker mappingCollect backs the request binders and reports
+// every locatable field error in one pass.
 func mapping(value reflect.Value, field reflect.StructField, setter setter, tag string) (bool, error) {
-	if field.Tag.Get(tag) == "-" { // just ignoring this field
-		return false, nil
+	c := newFieldCollector()
+	isSet := mappingCollect(value, field, setter, tag, c)
+	if len(c.errs) > 0 {
+		return isSet, c.errs[0].Err
 	}
-
-	vKind := value.Kind()
-
-	if vKind == reflect.Ptr {
-		var isNew bool
-		vPtr := value
-		if value.IsNil() {
-			isNew = true
-			vPtr = reflect.New(value.Type().Elem())
-		}
-		isSet, err := mapping(vPtr.Elem(), field, setter, tag)
-		if err != nil {
-			return false, err
-		}
-		if isNew && isSet {
-			value.Set(vPtr)
-		}
-		return isSet, nil
-	}
-
-	if vKind != reflect.Struct || !field.Anonymous {
-		ok, err := tryToSetValue(value, field, setter, tag)
-		if err != nil {
-			return false, err
-		}
-		if ok {
-			return true, nil
-		}
-	}
-
-	if vKind == reflect.Struct {
-		tValue := value.Type()
-
-		var isSet bool
-		for i := range value.NumField() {
-			sf := tValue.Field(i)
-			if sf.PkgPath != "" && !sf.Anonymous { // unexported
-				continue
-			}
-			ok, err := mapping(value.Field(i), sf, setter, tag)
-			if err != nil {
-				return false, err
-			}
-			isSet = isSet || ok
-		}
-		return isSet, nil
-	}
-	return false, nil
+	return isSet, nil
 }
 
 type setOptions struct {

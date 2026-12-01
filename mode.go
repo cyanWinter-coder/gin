@@ -94,6 +94,15 @@ func EnableJsonDecoderDisallowUnknownFields() {
 	binding.EnableDecoderDisallowUnknownFields = true
 }
 
+// EnableFormDisallowUnknownFields sets true for binding.EnableFormDisallowUnknownFields so that
+// form, query and multipart binding reject request keys which do not match any
+// field of the destination struct. By default unknown form/query keys are
+// ignored for backward compatibility. For a single request, use
+// Context.ShouldBindStrictForm / Context.BindStrictForm instead.
+func EnableFormDisallowUnknownFields() {
+	binding.EnableFormDisallowUnknownFields = true
+}
+
 // Mode returns current gin mode.
 func Mode() string {
 	return modeName.Load().(string)

@@ -75,8 +75,10 @@ var Validator StructValidator = &defaultValidator{}
 // present in the request to struct instances.
 var (
 	JSON          BindingBody = jsonBinding{}
+	StrictJSON    BindingBody = strictJSONBinding{}
 	XML           BindingBody = xmlBinding{}
 	Form          Binding     = formBinding{}
+	StrictForm    Binding     = strictFormBinding{}
 	Query         Binding     = queryBinding{}
 	FormPost      Binding     = formPostBinding{}
 	FormMultipart Binding     = formMultipartBinding{}

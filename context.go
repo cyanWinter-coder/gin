@@ -786,6 +786,21 @@ func (c *Context) BindJSON(obj any) error {
 	return c.MustBindWith(obj, binding.JSON)
 }
 
+// BindStrictJSON is a shortcut for c.MustBindWith(obj, binding.StrictJSON).
+// Unlike BindJSON, it rejects JSON objects containing fields that are unknown
+// to obj. All locatable field errors are collected and returned together.
+func (c *Context) BindStrictJSON(obj any) error {
+	return c.MustBindWith(obj, binding.StrictJSON)
+}
+
+// BindStrictForm is a shortcut for c.MustBindWith(obj, binding.StrictForm).
+// Unlike BindForm/Default binding, it rejects form, query and multipart keys
+// that are unknown to obj. All locatable field errors are collected and
+// returned together.
+func (c *Context) BindStrictForm(obj any) error {
+	return c.MustBindWith(obj, binding.StrictForm)
+}
+
 // BindXML is a shortcut for c.MustBindWith(obj, binding.XML).
 func (c *Context) BindXML(obj any) error {
 	return c.MustBindWith(obj, binding.XML)
@@ -888,6 +903,24 @@ func (c *Context) ShouldBind(obj any) error {
 //	c.JSON(http.StatusOK, user)
 func (c *Context) ShouldBindJSON(obj any) error {
 	return c.ShouldBindWith(obj, binding.JSON)
+}
+
+// ShouldBindStrictJSON is a shortcut for c.ShouldBindWith(obj, binding.StrictJSON).
+// It works like ShouldBindJSON but rejects JSON fields unknown to obj and
+// collects every locatable field error in the returned FieldErrors. It only
+// affects this call, whereas binding.EnableDecoderDisallowUnknownFields
+// applies to every JSON binding.
+func (c *Context) ShouldBindStrictJSON(obj any) error {
+	return c.ShouldBindWith(obj, binding.StrictJSON)
+}
+
+// ShouldBindStrictForm is a shortcut for c.ShouldBindWith(obj, binding.StrictForm).
+// It works like ShouldBindQuery/Form but rejects form, query and multipart
+// keys unknown to obj and collects every locatable field error in the
+// returned FieldErrors. It only affects this call, whereas
+// binding.EnableFormDisallowUnknownFields applies to every form binding.
+func (c *Context) ShouldBindStrictForm(obj any) error {
+	return c.ShouldBindWith(obj, binding.StrictForm)
 }
 
 // ShouldBindXML is a shortcut for c.ShouldBindWith(obj, binding.XML).

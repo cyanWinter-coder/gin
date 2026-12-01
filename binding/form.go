@@ -28,10 +28,7 @@ func (formBinding) Bind(req *http.Request, obj any) error {
 	if err := req.ParseMultipartForm(defaultMemory); err != nil && !errors.Is(err, http.ErrNotMultipart) {
 		return err
 	}
-	if err := mapForm(obj, req.Form); err != nil {
-		return err
-	}
-	return validate(obj)
+	return bindFormValues(obj, req.Form, EnableFormDisallowUnknownFields)
 }
 
 func (formPostBinding) Name() string {
@@ -42,10 +39,7 @@ func (formPostBinding) Bind(req *http.Request, obj any) error {
 	if err := req.ParseForm(); err != nil {
 		return err
 	}
-	if err := mapForm(obj, req.PostForm); err != nil {
-		return err
-	}
-	return validate(obj)
+	return bindFormValues(obj, req.PostForm, EnableFormDisallowUnknownFields)
 }
 
 func (formMultipartBinding) Name() string {
@@ -56,9 +50,31 @@ func (formMultipartBinding) Bind(req *http.Request, obj any) error {
 	if err := req.ParseMultipartForm(defaultMemory); err != nil {
 		return err
 	}
-	if err := mappingByPtr(obj, (*multipartRequest)(req), "form"); err != nil {
+	return bindMultipartValues(obj, req, EnableFormDisallowUnknownFields)
+}
+
+// strictFormBinding is a form binding that always rejects request keys which
+// are unknown to the destination struct, independently of
+// EnableFormDisallowUnknownFields. All locatable field errors are collected
+// and returned together as FieldErrors.
+type strictFormBinding struct{}
+
+func (strictFormBinding) Name() string {
+	return "strict-form"
+}
+
+func (strictFormBinding) Bind(req *http.Request, obj any) error {
+	if err := req.ParseForm(); err != nil {
 		return err
 	}
-
-	return validate(obj)
+	if err := req.ParseMultipartForm(defaultMemory); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		return err
+	}
+	// A multipart request carries values in MultipartForm; ParseMultipartForm
+	// above has populated it. Prefer the multipart pipeline when file parts
+	// or multipart values are present, otherwise bind the merged Form map.
+	if req.MultipartForm != nil {
+		return bindMultipartValues(obj, req, true)
+	}
+	return bindFormValues(obj, req.Form, true)
 }
