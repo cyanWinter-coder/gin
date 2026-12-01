@@ -47,6 +47,33 @@ func TestPanicClean(t *testing.T) {
 	assert.NotContains(t, buffer.String(), password)
 }
 
+// TestPanicCleanProxyAuthorization asserts that a proxy token is not leaked
+// into the recovery log when a panic is recovered.
+func TestPanicCleanProxyAuthorization(t *testing.T) {
+	buffer := new(strings.Builder)
+	router := New()
+	token := "cHJveHk6c2VjcmV0LXRva2Vu"
+	router.Use(RecoveryWithWriter(buffer))
+	router.GET("/recovery", func(_ *Context) {
+		panic("Oops, Houston, we have a problem")
+	})
+	// Debug mode prints the request dump into the recovery log.
+	SetMode(DebugMode)
+	// RUN
+	w := PerformRequest(router, http.MethodGet, "/recovery",
+		header{
+			Key:   "Proxy-Authorization",
+			Value: "Basic " + token,
+		},
+	)
+	// TEST
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Contains(t, buffer.String(), "Proxy-Authorization: *")
+	assert.NotContains(t, buffer.String(), token)
+
+	SetMode(TestMode)
+}
+
 // TestPanicInHandler assert that panic has been recovered.
 func TestPanicInHandler(t *testing.T) {
 	buffer := new(strings.Builder)
@@ -336,6 +363,26 @@ func TestSecureRequestDump(t *testing.T) {
 			}(),
 			wantContains:   "Authorization: *",
 			wantNotContain: "token123",
+		},
+		{
+			name: "Proxy-Authorization header",
+			req: func() *http.Request {
+				r, _ := http.NewRequest(http.MethodGet, "http://example.com", nil)
+				r.Header.Set("Proxy-Authorization", "Basic cHJveHk6c2VjcmV0")
+				return r
+			}(),
+			wantContains:   "Proxy-Authorization: *",
+			wantNotContain: "cHJveHk6c2VjcmV0",
+		},
+		{
+			name: "proxy-authorization header lowercase",
+			req: func() *http.Request {
+				r, _ := http.NewRequest(http.MethodGet, "http://example.com", nil)
+				r.Header.Set("proxy-authorization", "Bearer proxy-secret")
+				return r
+			}(),
+			wantContains:   "Proxy-Authorization: *",
+			wantNotContain: "proxy-secret",
 		},
 		{
 			name: "No Authorization header",

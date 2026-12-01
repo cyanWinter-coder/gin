@@ -226,6 +226,74 @@ func TestMiddlewareFailHandlersChain(t *testing.T) {
 	assert.Equal(t, "A", signature)
 }
 
+// TestMiddlewareAbortCommitsResponseOnce ensures that once a middleware
+// aborts the chain after choosing a status code (e.g. an auth middleware
+// rejecting the request), pending handlers are not called and middleware
+// resuming after c.Next() cannot override the status code.
+func TestMiddlewareAbortCommitsResponseOnce(t *testing.T) {
+	signature := ""
+	router := New()
+	router.Use(func(c *Context) {
+		signature += "A"
+		c.Next()
+		// Post-processing must not override the status of an aborted request.
+		c.Status(http.StatusOK)
+		signature += "B"
+	})
+	router.Use(func(c *Context) {
+		signature += "C"
+		// Auth middleware rejects the request after choosing a status.
+		c.Status(http.StatusUnauthorized)
+		c.Abort()
+		signature += "D"
+	})
+	router.Use(func(c *Context) {
+		signature += " X "
+	})
+	router.GET("/", func(c *Context) {
+		signature += " Y "
+	})
+
+	// RUN
+	w := PerformRequest(router, http.MethodGet, "/")
+
+	// TEST
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.Equal(t, "ACDB", signature)
+}
+
+// TestMiddlewareAbortAfterPartialResponse ensures that aborting after a
+// partial response was written commits the response exactly once and later
+// middleware can neither override the status code nor run pending handlers.
+func TestMiddlewareAbortAfterPartialResponse(t *testing.T) {
+	signature := ""
+	router := New()
+	router.Use(func(c *Context) {
+		c.Next()
+		// The response was already committed by the middleware below;
+		// this must not take effect.
+		c.Status(http.StatusInternalServerError)
+		signature += "A"
+	})
+	router.Use(func(c *Context) {
+		c.Writer.WriteHeader(http.StatusUnauthorized)
+		_, _ = c.Writer.WriteString("denied")
+		c.Abort()
+	})
+	router.GET("/", func(c *Context) {
+		signature += " X "
+		c.String(http.StatusOK, "ok")
+	})
+
+	// RUN
+	w := PerformRequest(router, http.MethodGet, "/")
+
+	// TEST
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.Equal(t, "denied", w.Body.String())
+	assert.Equal(t, "A", signature)
+}
+
 func TestMiddlewareWrite(t *testing.T) {
 	router := New()
 	router.Use(func(c *Context) {

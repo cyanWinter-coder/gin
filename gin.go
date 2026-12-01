@@ -700,6 +700,10 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	engine.handleHTTPRequest(c)
 
+	// Clear request-scoped state before the context goes back to the pool,
+	// so a reused context can never expose data (e.g. auth identity keys)
+	// from the request that just finished.
+	c.release()
 	engine.pool.Put(c)
 }
 

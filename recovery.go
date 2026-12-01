@@ -91,16 +91,24 @@ func CustomRecoveryWithWriter(out io.Writer, handle RecoveryFunc) HandlerFunc {
 	}
 }
 
-// secureRequestDump returns a sanitized HTTP request dump where the Authorization header,
-// if present, is replaced with a masked value ("Authorization: *") to avoid leaking sensitive credentials.
+// sensitiveAuthHeaders lists the request headers whose values carry
+// credentials or tokens and must never appear in recovery logs.
+var sensitiveAuthHeaders = []string{"Authorization", "Proxy-Authorization"}
+
+// secureRequestDump returns a sanitized HTTP request dump where credential
+// headers (Authorization, Proxy-Authorization), if present, are replaced with
+// a masked value (e.g. "Authorization: *") to avoid leaking sensitive tokens.
 //
-// Currently, only the Authorization header is sanitized. All other headers and request data remain unchanged.
+// All other headers and request data remain unchanged.
 func secureRequestDump(r *http.Request) string {
 	httpRequest, _ := httputil.DumpRequest(r, false)
 	lines := strings.Split(bytesconv.BytesToString(httpRequest), "\r\n")
 	for i, line := range lines {
-		if strings.HasPrefix(line, "Authorization:") {
-			lines[i] = "Authorization: *"
+		for _, header := range sensitiveAuthHeaders {
+			if strings.HasPrefix(line, header+":") {
+				lines[i] = header + ": *"
+				break
+			}
 		}
 	}
 	return strings.Join(lines, "\r\n")

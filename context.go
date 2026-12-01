@@ -117,6 +117,19 @@ func (c *Context) reset() {
 	*c.skippedNodes = (*c.skippedNodes)[:0]
 }
 
+// release clears request-scoped state before the context is returned to the
+// pool. reset performs the same clearing when the context is checked out for
+// the next request; doing it on the way in as well guarantees that a pooled
+// context never retains user data (such as auth identity keys) between
+// requests.
+func (c *Context) release() {
+	c.Keys = nil
+	c.Errors = c.Errors[:0]
+	c.Accepted = nil
+	c.queryCache = nil
+	c.formCache = nil
+}
+
 // Copy returns a copy of the current context that can be safely used outside the request's scope.
 // This has to be used when the context has to be passed to a goroutine.
 func (c *Context) Copy() *Context {
@@ -213,8 +226,16 @@ func (c *Context) IsAborted() bool {
 // Let's say you have an authorization middleware that validates that the current request is authorized.
 // If the authorization fails (ex: the password does not match), call Abort to ensure the remaining handlers
 // for this request are not called.
+//
+// If a non-default status code has already been set (or a partial response
+// written), Abort also commits the response headers, so middleware resuming
+// after c.Next() cannot override the status code of an aborted request and
+// the response is committed exactly once.
 func (c *Context) Abort() {
 	c.index = abortIndex
+	if !c.Writer.Written() && c.Writer.Status() != defaultStatus {
+		c.Writer.WriteHeaderNow()
+	}
 }
 
 // AbortWithStatus calls `Abort()` and writes the headers with the specified status code.

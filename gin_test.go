@@ -1195,3 +1195,51 @@ func TestRouterQueryMethod(t *testing.T) {
 	router.ServeHTTP(w2, req2)
 	assert.Equal(t, http.StatusNotFound, w2.Code)
 }
+
+func TestServeHTTPContextReuseDoesNotLeakKeys(t *testing.T) {
+	router := New()
+	router.Use(func(c *Context) {
+		if user := c.GetHeader("X-User"); user != "" {
+			c.Set(AuthUserKey, user)
+		}
+	})
+	router.GET("/", func(c *Context) {
+		user, exists := c.Get(AuthUserKey)
+		if !exists {
+			user = "anonymous"
+		}
+		c.String(http.StatusOK, "%s", user)
+	})
+
+	w := PerformRequest(router, http.MethodGet, "/", header{Key: "X-User", Value: "alice"})
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "alice", w.Body.String())
+
+	// The next request reuses a pooled context; it must not see the
+	// previous request's identity keys.
+	w = PerformRequest(router, http.MethodGet, "/")
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "anonymous", w.Body.String())
+}
+
+func TestServeHTTPReleasesRequestScope(t *testing.T) {
+	router := New()
+	var captured *Context
+	router.GET("/", func(c *Context) {
+		c.Set(AuthUserKey, "alice")
+		_ = c.Error(assert.AnError)
+		captured = c
+		c.Status(http.StatusNoContent)
+	})
+
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusNoContent, w.Code)
+
+	// Once the request is done, the context must not retain any
+	// request-scoped data while sitting in the pool.
+	assert.Nil(t, captured.Keys)
+	assert.Empty(t, captured.Errors)
+	assert.Nil(t, captured.Accepted)
+}
