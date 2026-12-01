@@ -199,6 +199,10 @@ type Engine struct {
 	maxSections      uint16
 	trustedProxies   []string
 	trustedCIDRs     []*net.IPNet
+
+	// startupMu guards activeStartup for the transactional Start lifecycle.
+	startupMu     sync.Mutex
+	activeStartup *Startup
 }
 
 var _ IRouter = (*Engine)(nil)
