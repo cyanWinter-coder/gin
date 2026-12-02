@@ -1207,9 +1207,29 @@ func (c *Context) Render(code int, r render.Render) {
 		return
 	}
 
+	// Snapshot the failure state before rendering: a render that itself hits a
+	// broken write latches the error inside Write, while a render performed
+	// after an earlier failure only receives the latched error back from the
+	// suppressed write.
+	alreadyFailed := c.writermem.WriteError() != nil
+
 	if err := r.Render(c.Writer); err != nil {
-		// Pushing error to c.Errors
-		_ = c.Error(err)
+		// A render that fails after the response was committed leaves a
+		// truncated body (for example a streaming reader failed mid-copy or
+		// the client disconnected). Latch the failure on the canonical Gin
+		// writer. c.Writer may be a middleware wrapper around it; such wrappers
+		// delegate writes to the same responseWriter state, so latching
+		// c.writermem also stops later error responses through the wrapper.
+		if c.writermem.Committed() {
+			c.writermem.markFailed(err)
+		}
+		// Record the root failure, but avoid appending a duplicate error when
+		// this render was merely a suppressed write on an already failed
+		// response (e.g. a late c.JSON after a failed file/stream transfer).
+		if !alreadyFailed || !errors.Is(err, c.writermem.WriteError()) {
+			// Pushing error to c.Errors
+			_ = c.Error(err)
+		}
 		c.Abort()
 	}
 }
@@ -1337,11 +1357,21 @@ func (c *Context) DataFromReader(code int, contentLength int64, contentType stri
 }
 
 // File writes the specified file into the body stream in an efficient way.
+//
+// Range requests and conditional headers (If-Modified-Since, If-None-Match,
+// ...) are handled by net/http's http.ServeFile, which emits 206 Partial
+// Content with Content-Range for ranges and 304 Not Modified for fresh
+// representations. A failure while copying the file (typically a client
+// disconnect) is recorded on the response writer and attached to c.Errors so
+// the Logger middleware and other observers can see the interrupted transfer.
 func (c *Context) File(filepath string) {
 	http.ServeFile(c.Writer, c.Request, filepath)
+	c.reportWriterFailure()
 }
 
 // FileFromFS writes the specified file from http.FileSystem into the body stream in an efficient way.
+// Range requests and conditional headers are handled by the underlying
+// http.FileServer (see Context.File for the failure-observation behavior).
 func (c *Context) FileFromFS(filepath string, fs http.FileSystem) {
 	defer func(old string) {
 		c.Request.URL.Path = old
@@ -1350,6 +1380,7 @@ func (c *Context) FileFromFS(filepath string, fs http.FileSystem) {
 	c.Request.URL.Path = filepath
 
 	http.FileServer(fs).ServeHTTP(c.Writer, c.Request)
+	c.reportWriterFailure()
 }
 
 var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
@@ -1359,7 +1390,10 @@ func escapeQuotes(s string) string {
 }
 
 // FileAttachment writes the specified file into the body stream in an efficient way
-// On the client side, the file will typically be downloaded with the given filename
+// On the client side, the file will typically be downloaded with the given filename.
+//
+// The Content-Disposition header is set before http.ServeFile runs, so Range and
+// conditional handling stays intact (the attachment header is preserved).
 func (c *Context) FileAttachment(filepath, filename string) {
 	if isASCII(filename) {
 		c.Writer.Header().Set("Content-Disposition", `attachment; filename="`+escapeQuotes(filename)+`"`)
@@ -1367,6 +1401,16 @@ func (c *Context) FileAttachment(filepath, filename string) {
 		c.Writer.Header().Set("Content-Disposition", `attachment; filename*=UTF-8''`+url.QueryEscape(filename))
 	}
 	http.ServeFile(c.Writer, c.Request, filepath)
+	c.reportWriterFailure()
+}
+
+// reportWriterFailure surfaces a failure latched by the response writer (for
+// example a broken connection during a large file transfer) on the context
+// errors. It is a no-op for healthy responses.
+func (c *Context) reportWriterFailure() {
+	if err := c.Writer.WriteError(); err != nil {
+		_ = c.Error(err)
+	}
 }
 
 // SSEvent writes a Server-Sent Event into the body stream.
@@ -1378,7 +1422,13 @@ func (c *Context) SSEvent(name string, message any) {
 }
 
 // Stream sends a streaming response and returns a boolean
-// indicates "Is client disconnected in middle of stream"
+// indicates "Is client disconnected in middle of stream".
+//
+// The step function writes one chunk to the response writer and reports whether
+// the stream should stay open. If a write fails (client disconnect or a broken
+// downstream reader), the writer latches the error and Stream stops the loop
+// and returns true; further writes from the step or from error handling are
+// suppressed by the writer instead of being appended to the partial response.
 func (c *Context) Stream(step func(w io.Writer) bool) bool {
 	w := c.Writer
 	clientGone := w.CloseNotify()
@@ -1389,6 +1439,10 @@ func (c *Context) Stream(step func(w io.Writer) bool) bool {
 		default:
 			keepOpen := step(w)
 			w.Flush()
+			if err := w.WriteError(); err != nil {
+				_ = c.Error(err)
+				return true
+			}
 			if !keepOpen {
 				return false
 			}
