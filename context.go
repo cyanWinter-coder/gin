@@ -94,6 +94,10 @@ type Context struct {
 	// SameSite allows a server to define a cookie attribute making it impossible for
 	// the browser to send this cookie along with cross-site requests.
 	sameSite http.SameSite
+
+	// term is the request's unique terminal-state coordinator. It is reset
+	// together with the rest of the request-scoped state in reset().
+	term terminalState
 }
 
 /************************************/
@@ -115,6 +119,22 @@ func (c *Context) reset() {
 	c.sameSite = 0
 	*c.params = (*c.params)[:0]
 	*c.skippedNodes = (*c.skippedNodes)[:0]
+	c.term.begin()
+}
+
+// release clears request-scoped state before the context is returned to the
+// pool. reset performs the same clearing when the context is checked out for
+// the next request; releasing on the way in as well guarantees that a pooled
+// context never retains user data (keys, errors, caches) or a settled terminal
+// state between requests, so a failed request cannot leave half-updated state
+// that the next request could observe.
+func (c *Context) release() {
+	c.Keys = nil
+	c.Errors = c.Errors[:0]
+	c.Accepted = nil
+	c.queryCache = nil
+	c.formCache = nil
+	c.term.begin()
 }
 
 // Copy returns a copy of the current context that can be safely used outside the request's scope.
@@ -213,8 +233,20 @@ func (c *Context) IsAborted() bool {
 // Let's say you have an authorization middleware that validates that the current request is authorized.
 // If the authorization fails (ex: the password does not match), call Abort to ensure the remaining handlers
 // for this request are not called.
+//
+// If a non-default status code has already been selected but the response has
+// not been committed yet, Abort flushes the headers immediately so the
+// short-circuit is the request's unique terminal response: middleware resuming
+// after c.Next() cannot override the status code of an aborted request. The
+// commit is idempotent, so repeated Abort/Status calls leave no half-updated
+// state. Aborting without an explicit status keeps the headers uncommitted,
+// allowing an outer error-handling middleware to decide the final response.
 func (c *Context) Abort() {
 	c.index = abortIndex
+	if !c.Writer.Written() && c.Writer.Status() != defaultStatus {
+		c.Writer.WriteHeaderNow()
+	}
+	c.term.settle(terminalAborted, nil)
 }
 
 // AbortWithStatus calls `Abort()` and writes the headers with the specified status code.
@@ -1207,9 +1239,31 @@ func (c *Context) Render(code int, r render.Render) {
 		return
 	}
 
+	// Snapshot the failure state before rendering: a render that fails while
+	// writing latches the error inside the canonical writer, while a render
+	// performed after an earlier terminal failure only receives the latched
+	// error back from the suppressed write.
+	alreadyFailed := c.writermem.WriteError() != nil
+
 	if err := r.Render(c.Writer); err != nil {
-		// Pushing error to c.Errors
-		_ = c.Error(err)
+		// A render that fails after the response was committed leaves a
+		// truncated body (for example a streaming reader failed mid-copy or
+		// the client disconnected). Latch the failure on the canonical Gin
+		// writer so later error responses cannot append to the committed
+		// response. c.Writer may be a middleware wrapper around it; such
+		// wrappers delegate writes to the same responseWriter state.
+		if c.responseCommitted() {
+			c.writermem.markFailed(err)
+			c.term.settle(terminalWriteFailed, err)
+		}
+		// Record the root failure once. A render that merely re-surfaces the
+		// already latched failure from a suppressed late write must not append
+		// a duplicate error to c.Errors (which the Logger would otherwise log
+		// as a repeated error state).
+		if !alreadyFailed || !errors.Is(err, c.writermem.WriteError()) {
+			// Pushing error to c.Errors
+			_ = c.Error(err)
+		}
 		c.Abort()
 	}
 }
@@ -1378,7 +1432,14 @@ func (c *Context) SSEvent(name string, message any) {
 }
 
 // Stream sends a streaming response and returns a boolean
-// indicates "Is client disconnected in middle of stream"
+// indicates "Is client disconnected in middle of stream".
+//
+// The step function writes one chunk to the response writer and reports whether
+// the stream should stay open. If a write fails (client disconnect or a broken
+// downstream reader), the canonical writer latches the error and Stream stops
+// the loop and returns true; further writes from the step or from error
+// handling are suppressed by the writer instead of being appended to the
+// partial response.
 func (c *Context) Stream(step func(w io.Writer) bool) bool {
 	w := c.Writer
 	clientGone := w.CloseNotify()
@@ -1389,6 +1450,11 @@ func (c *Context) Stream(step func(w io.Writer) bool) bool {
 		default:
 			keepOpen := step(w)
 			w.Flush()
+			if err := c.writermem.WriteError(); err != nil {
+				_ = c.Error(err)
+				c.term.settle(terminalWriteFailed, err)
+				return true
+			}
 			if !keepOpen {
 				return false
 			}

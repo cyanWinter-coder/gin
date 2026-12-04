@@ -8,7 +8,6 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -17,7 +16,6 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin/internal/bytesconv"
@@ -57,35 +55,65 @@ func CustomRecoveryWithWriter(out io.Writer, handle RecoveryFunc) HandlerFunc {
 	}
 	return func(c *Context) {
 		defer func() {
-			if rec := recover(); rec != nil {
-				// Check for a broken connection, as it is not really a
-				// condition that warrants a panic stack trace.
-				var isBrokenPipe bool
-				err, ok := rec.(error)
-				if ok {
-					isBrokenPipe = errors.Is(err, syscall.EPIPE) ||
-						errors.Is(err, syscall.ECONNRESET) ||
-						errors.Is(err, http.ErrAbortHandler)
-				}
-				if logger != nil {
-					if isBrokenPipe {
-						logger.Printf("%s\n%s%s", rec, secureRequestDump(c.Request), reset)
-					} else if IsDebugging() {
-						logger.Printf("[Recovery] %s panic recovered:\n%s\n%s\n%s%s",
-							timeFormat(time.Now()), secureRequestDump(c.Request), rec, stack(stackSkip), reset)
-					} else {
-						logger.Printf("[Recovery] %s panic recovered:\n%s\n%s%s",
-							timeFormat(time.Now()), rec, stack(stackSkip), reset)
-					}
-				}
-				if isBrokenPipe {
-					// If the connection is dead, we can't write a status to it.
-					c.Error(err) //nolint: errcheck
-					c.Abort()
+			rec := recover()
+			if rec == nil {
+				return
+			}
+
+			// Classify client cancellations and dead connections first. They
+			// are not server faults: the connection cannot receive a new
+			// status/body, so they get a diagnostic log only and must never be
+			// reported as a recovered server panic or answered with a 500.
+			clientGone, recErr := classifyRecoveredPanic(rec)
+			if clientGone {
+				c.term.settle(terminalClientGone, recErr)
+			} else {
+				c.term.settle(terminalRecovered, recErr)
+			}
+
+			if logger != nil {
+				if clientGone {
+					// Check for a broken/cancelled connection, as it is not
+					// really a condition that warrants a panic stack trace.
+					logger.Printf("%s\n%s%s", rec, secureRequestDump(c.Request), reset)
+				} else if IsDebugging() {
+					logger.Printf("[Recovery] %s panic recovered:\n%s\n%s\n%s%s",
+						timeFormat(time.Now()), secureRequestDump(c.Request), rec, stack(stackSkip), reset)
 				} else {
-					handle(c, rec)
+					logger.Printf("[Recovery] %s panic recovered:\n%s\n%s%s",
+						timeFormat(time.Now()), rec, stack(stackSkip), reset)
 				}
 			}
+
+			if clientGone {
+				// If the connection is dead or the client cancelled, we
+				// can't write a status to it. Record the diagnostic on the
+				// context for observers (Logger/error middleware) and stop the
+				// chain; Abort preserves a status the handler already selected
+				// and commits it once when possible.
+				if recErr != nil {
+					c.Error(recErr) //nolint: errcheck
+				}
+				c.Abort()
+				return
+			}
+
+			// A genuine server panic. If the response was already committed
+			// (status line/headers or body sent, e.g. the handler wrote a
+			// 2xx response and then panicked), the error handler can no longer
+			// decide the status or body. Latch the failure on the canonical
+			// writer so the configured recovery handler — including a custom
+			// one that renders an error — cannot append error content to the
+			// committed response; its writes are discarded at the writer.
+			if c.responseCommitted() {
+				c.writermem.markFailed(recErr)
+			}
+
+			// The recovery handler decides the response for an uncommitted
+			// request (the default records the error and answers 500). When
+			// the response is committed the writer latch keeps any renders
+			// from reaching the connection.
+			handle(c, rec)
 		}()
 		c.Next()
 	}
@@ -110,6 +138,17 @@ func defaultHandleRecovery(c *Context, err any) {
 	e, ok := err.(error)
 	if !ok {
 		e = fmt.Errorf("%v", err)
+	}
+	if c.responseCommitted() {
+		// The response is already committed, so the 500 status and an error
+		// body can no longer be produced. Keep the first failure latched (the
+		// Recovery middleware already latched the panic cause), record the
+		// root error exactly once for logging/observers and stop the chain.
+		// No error payload is appended to the partial response.
+		c.writermem.markFailed(e)
+		c.Error(e) //nolint: errcheck
+		c.Abort()
+		return
 	}
 	c.Error(e) //nolint: errcheck
 	c.AbortWithStatus(http.StatusInternalServerError)

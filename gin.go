@@ -700,6 +700,14 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	engine.handleHTTPRequest(c)
 
+	// Every request reaches this point exactly once: the chain returned
+	// normally, a middleware short-circuited it with Abort, or a Recovery
+	// middleware converted a panic into a handled terminal outcome. Run the
+	// single idempotent finalization pass (unique terminal classification +
+	// canonical header commit), then release request-scoped state so the
+	// pooled context handed to the next request carries no half-updated state.
+	c.finalize()
+	c.release()
 	engine.pool.Put(c)
 }
 

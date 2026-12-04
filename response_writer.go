@@ -50,6 +50,18 @@ type responseWriter struct {
 	http.ResponseWriter
 	size   int
 	status int
+
+	// committed is set as soon as the status line/headers are handed to the
+	// underlying ResponseWriter (see WriteHeaderNow) or the connection is
+	// hijacked. It is the explicit, reset-safe counterpart of the size-based
+	// Written() predicate.
+	committed bool
+
+	// writeErr latches the first error reported by the underlying writer or
+	// by a render/recovery path that failed after the response was committed.
+	// Once set, further Write/WriteString calls are discarded instead of
+	// appending more bytes to an already committed/truncated response.
+	writeErr error
 }
 
 var _ ResponseWriter = (*responseWriter)(nil)
@@ -62,6 +74,8 @@ func (w *responseWriter) reset(writer http.ResponseWriter) {
 	w.ResponseWriter = writer
 	w.size = noWritten
 	w.status = defaultStatus
+	w.committed = false
+	w.writeErr = nil
 }
 
 func (w *responseWriter) WriteHeader(code int) {
@@ -75,24 +89,69 @@ func (w *responseWriter) WriteHeader(code int) {
 }
 
 func (w *responseWriter) WriteHeaderNow() {
+	// Keep the historical size-based guard (size == noWritten means the
+	// header has not been flushed yet) so zero-value responseWriter literals
+	// and the existing Written()/Size() contract keep working.
 	if !w.Written() {
 		w.size = 0
+		w.committed = true
 		w.ResponseWriter.WriteHeader(w.status)
 	}
 }
 
 func (w *responseWriter) Write(data []byte) (n int, err error) {
 	w.WriteHeaderNow()
+	if w.writeErr != nil {
+		// The response is already broken or its terminal failure has been
+		// latched; never forward more bytes. Returning the latched error lets
+		// io.Copy/renderers/Stream stop promptly instead of appending an error
+		// payload to the committed response.
+		return 0, w.writeErr
+	}
 	n, err = w.ResponseWriter.Write(data)
 	w.size += n
+	if err != nil && w.writeErr == nil {
+		w.writeErr = err
+	}
 	return
 }
 
 func (w *responseWriter) WriteString(s string) (n int, err error) {
 	w.WriteHeaderNow()
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
 	n, err = io.WriteString(w.ResponseWriter, s)
 	w.size += n
+	if err != nil && w.writeErr == nil {
+		w.writeErr = err
+	}
 	return
+}
+
+// markFailed latches err as the response failure when the failure originated
+// outside the writer itself (for example a render or recovery path that hit a
+// broken/committed response). The first failure is preserved; later marks
+// and writes are ignored.
+func (w *responseWriter) markFailed(err error) {
+	if err == nil || w.writeErr != nil {
+		return
+	}
+	w.writeErr = err
+}
+
+// Committed reports whether the response status line and headers have been
+// committed to the underlying connection (or the connection was hijacked). Once
+// committed the status code and headers can no longer be changed.
+func (w *responseWriter) Committed() bool {
+	return w.committed
+}
+
+// WriteError returns the first error encountered while writing the response
+// (a failed copy, a client disconnect, a latched terminal failure), or nil
+// if no write has failed.
+func (w *responseWriter) WriteError() error {
+	return w.writeErr
 }
 
 func (w *responseWriter) Status() int {
@@ -121,7 +180,11 @@ func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if w.size < 0 {
 		w.size = 0
 	}
-	return hijacker.Hijack()
+	conn, readWriter, err := hijacker.Hijack()
+	if err == nil {
+		w.committed = true
+	}
+	return conn, readWriter, err
 }
 
 // CloseNotify implements the http.CloseNotifier interface.
