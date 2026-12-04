@@ -2655,6 +2655,78 @@ func main() {
 }
 ```
 
+#### Forwarded header and strict chain resolution
+
+`Context.ClientIP()` keeps its historical best-effort contract and now also
+walks the RFC 7239 `Forwarded` header (`for=` parameter) through the same
+trusted-proxy reverse chain when the configured `RemoteIPHeaders` produce no
+address. Its return value and the `LogFormatterParams.ClientIP` log field are
+unchanged for direct connections, a single trusted proxy and the legacy
+`X-Forwarded-For`/`X-Real-IP` headers.
+
+For rate-limit identity and audit logging that must distinguish a trustworthy
+address from a tampered or broken chain, use the error-returning resolver:
+
+```go
+router.SetTrustedProxies([]string{"10.0.0.1", "10.0.0.2"})
+
+router.GET("/", func(c *gin.Context) {
+  ip, err := c.ClientIPWithError()
+  if err != nil {
+    // err is (or wraps) *gin.ProxyChainError with Source/Hop/Index/Token
+    // locating the bad hop, and can be classified with errors.Is:
+    //   gin.ErrProxyChainBroken, gin.ErrProxyIllegalPort,
+    //   gin.ErrProxySourceConflict
+    c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+    return
+  }
+  // Use ip as the rate-limit/audit identity.
+})
+```
+
+`(*gin.Context).ResolveProxyChain()` returns a `*gin.ProxyChainReport` with the
+reconstructed hops, per-source observations, the trust-view version and all
+locatable errors. Resolution only traverses hops whose addresses are contained
+in the explicitly configured trusted CIDRs; a direct peer that is not trusted
+is treated as the client and forwarded headers are ignored. The resolver
+reports:
+
+- `gin.ProxyChainBrokenChain` — an empty/unparseable address, `for=unknown` or
+  a malformed bracketed IPv6 literal at a hop;
+- `gin.ProxyChainIllegalPort` — a port that is empty, non-numeric or outside
+  `0..65535` (for example `1.2.3.4:99999` or `[2001:db8::1]:abc`);
+- `gin.ProxyChainSourceConflict` — `Forwarded`, `X-Forwarded-For` and
+  `X-Real-IP` name different addresses for the same aligned hop.
+
+`SetTrustedProxies` compiles a new immutable trust view and publishes it
+atomically. New requests capture the new view; requests already in flight keep
+the view they captured, so a proxy configuration change never tears a running
+request's trust chain. `Engine.TrustedProxies()` returns a copy of the
+configured origins and `ProxyChainReport.TrustViewVersion` identifies the view
+used for a resolution.
+
+#### Diagnostic endpoint with masked headers
+
+A diagnostic interface that echoes request headers must never return
+credentials. Mount the built-in handler explicitly (it is not registered by
+default):
+
+```go
+router.GET("/debug/proxy-trust", gin.ProxyDiagnosticsHandler())
+```
+
+The handler returns JSON containing the best-effort `client_ip` (same value as
+`Context.ClientIP`, so log fields stay consistent), the structured
+`resolution` chain with any locatable errors, and the full `headers` map with
+sensitive values masked as `***`. The default denylist covers `Authorization`,
+`Proxy-Authorization`, `Cookie`, `Set-Cookie` and common API-key/token headers;
+extend it with `gin.WithAdditionalSensitiveHeaders("X-My-Token")` or make a
+bad chain answer with a non-2xx status via
+`gin.WithDiagnosticErrorStatus(http.StatusUnprocessableEntity)`. The masking
+helpers `gin.MaskedHeaders`, `gin.SanitizeHeaders` and
+`gin.IsSensitiveHeader` are available for custom diagnostics and audit logs.
+Protect the route with authentication or network policy when exposed.
+
 ## Testing
 
 The `net/http/httptest` package is preferable way for HTTP testing.

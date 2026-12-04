@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin/internal/bytesconv"
@@ -199,6 +200,16 @@ type Engine struct {
 	maxSections      uint16
 	trustedProxies   []string
 	trustedCIDRs     []*net.IPNet
+
+	// trustView is the atomically published, immutable snapshot of
+	// trustedProxies/trustedCIDRs used by request-scoped chain resolution.
+	// SetTrustedProxies compiles a new view and swaps the pointer; each
+	// request loads the pointer once, so in-flight requests keep their
+	// original trust view while new requests observe the new configuration.
+	trustView atomic.Pointer[proxyTrustView]
+	// trustSeq is the monotonically increasing version assigned to each
+	// published trust view (including the initial one).
+	trustSeq atomic.Uint64
 }
 
 var _ IRouter = (*Engine)(nil)
@@ -239,6 +250,9 @@ func New(opts ...OptionFunc) *Engine {
 		trustedProxies:         []string{"0.0.0.0/0", "::/0"},
 		trustedCIDRs:           defaultTrustedCIDRs,
 	}
+	// Publish the initial trust view so the request path reads an immutable
+	// snapshot instead of the mutable configuration fields.
+	engine.publishTrustView(engine.trustedProxies, engine.trustedCIDRs)
 	engine.engine = engine
 	engine.pool.New = func() any {
 		return engine.allocateContext(engine.maxParams)
@@ -471,6 +485,14 @@ func (engine *Engine) prepareTrustedCIDRs() ([]*net.IPNet, error) {
 // by default. If you want to disable this feature, use
 // Engine.SetTrustedProxies(nil), then Context.ClientIP() will
 // return the remote address directly.
+//
+// The compiled configuration is published as a single immutable trust view
+// atomically: requests started after the call use the new view, while
+// requests already in flight keep the view they captured. A non-nil error
+// means at least one origin was invalid; the successfully compiled prefix
+// is still published (matching the historical best-effort behavior), so
+// callers should treat the returned error as a configuration failure and
+// fix the list before relying on the new trust boundary.
 func (engine *Engine) SetTrustedProxies(trustedProxies []string) error {
 	engine.trustedProxies = trustedProxies
 	return engine.parseTrustedProxies()
@@ -481,10 +503,12 @@ func (engine *Engine) isUnsafeTrustedProxies() bool {
 	return engine.isTrustedProxy(net.ParseIP("0.0.0.0")) || engine.isTrustedProxy(net.ParseIP("::"))
 }
 
-// parseTrustedProxies parse Engine.trustedProxies to Engine.trustedCIDRs
+// parseTrustedProxies parse Engine.trustedProxies to Engine.trustedCIDRs and
+// publishes the result as the atomically current trust view.
 func (engine *Engine) parseTrustedProxies() error {
 	trustedCIDRs, err := engine.prepareTrustedCIDRs()
 	engine.trustedCIDRs = trustedCIDRs
+	engine.publishTrustView(engine.trustedProxies, trustedCIDRs)
 	return err
 }
 
@@ -493,34 +517,12 @@ func (engine *Engine) isTrustedProxy(ip net.IP) bool {
 	if engine.trustedCIDRs == nil {
 		return false
 	}
-	for _, cidr := range engine.trustedCIDRs {
-		if cidr.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return cidrContains(engine.trustedCIDRs, ip)
 }
 
 // validateHeader will parse X-Forwarded-For header and return the trusted client IP address
 func (engine *Engine) validateHeader(header string) (clientIP string, valid bool) {
-	if header == "" {
-		return "", false
-	}
-	items := strings.Split(header, ",")
-	for i := len(items) - 1; i >= 0; i-- {
-		ipStr := strings.TrimSpace(items[i])
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
-			break
-		}
-
-		// X-Forwarded-For is appended by proxy
-		// Check IPs in reverse order and stop when find untrusted proxy
-		if (i == 0) || (!engine.isTrustedProxy(ip)) {
-			return ipStr, true
-		}
-	}
-	return "", false
+	return validateHeaderChain(header, engine.trustedCIDRs)
 }
 
 // updateRouteTree do update to the route tree recursively

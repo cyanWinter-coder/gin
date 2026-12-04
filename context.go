@@ -994,6 +994,15 @@ func (c *Context) ShouldBindBodyWithPlain(obj any) error {
 // If it is it will then try to parse the headers defined in Engine.RemoteIPHeaders (defaulting to [X-Forwarded-For, X-Real-IP]).
 // If the headers are not syntactically valid OR the remote IP does not correspond to a trusted proxy,
 // the remote IP (coming from Request.RemoteAddr) is returned.
+//
+// The trust configuration is read from the engine's atomically published
+// immutable trust view captured for this call, so a concurrent
+// SetTrustedProxies change does not affect an in-flight request. When the
+// configured headers yield no address, the RFC 7239 Forwarded header is
+// walked through the same trusted reverse chain. ClientIP never returns an
+// error and keeps its historical output shape; callers that need locatable
+// chain errors (broken chain, illegal port, conflicting sources) should use
+// ClientIPWithError or ResolveProxyChain.
 func (c *Context) ClientIP() string {
 	// Check if we're running on a trusted platform, continue running backwards if error
 	if c.engine.TrustedPlatform != "" {
@@ -1010,6 +1019,11 @@ func (c *Context) ClientIP() string {
 			return addr
 		}
 	}
+
+	// Capture the current trust view once: the CIDR slice is immutable after
+	// publication, so the whole reverse walk is consistent for this request
+	// even if another goroutine swaps the engine's configuration.
+	view := c.engine.currentTrustView()
 
 	var (
 		trusted  bool
@@ -1030,16 +1044,22 @@ func (c *Context) ClientIP() string {
 		if remoteIP == nil {
 			return ""
 		}
-		trusted = c.engine.isTrustedProxy(remoteIP)
+		trusted = view.trusts(remoteIP)
 	}
 
 	if trusted && c.engine.ForwardedByClientIP && c.engine.RemoteIPHeaders != nil {
 		for _, headerName := range c.engine.RemoteIPHeaders {
 			headerValue := strings.Join(c.Request.Header.Values(headerName), ",")
-			ip, valid := c.engine.validateHeader(headerValue)
+			ip, valid := validateHeaderChain(headerValue, view.cidrs)
 			if valid {
 				return ip
 			}
+		}
+		// The RFC 7239 Forwarded header is not part of the legacy
+		// RemoteIPHeaders list; honor it through the same trusted reverse
+		// walk when the configured headers did not produce an address.
+		if ip, valid := validateForwardedBestEffort(c.Request.Header.Values(chainSourceForwarded), view.cidrs); valid {
+			return ip
 		}
 	}
 	return remoteIP.String()
