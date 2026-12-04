@@ -1144,7 +1144,20 @@ func (c *Context) GetRawData() ([]byte, error) {
 	if c.Request.Body == nil {
 		return nil, errors.New("cannot read nil body")
 	}
-	return io.ReadAll(c.Request.Body)
+	// Reuse the per-request body cache populated by GetRawData itself,
+	// ShouldBindBodyWith or ShouldBindMulti so repeated reads (and reads
+	// after a binding pass that consumed the stream) return the same bytes.
+	if cached, ok := c.Get(BodyBytesKey); ok {
+		if data, ok := cached.([]byte); ok {
+			return data, nil
+		}
+	}
+	data, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		return nil, err
+	}
+	c.Set(BodyBytesKey, data)
+	return data, nil
 }
 
 // SetSameSite with cookie

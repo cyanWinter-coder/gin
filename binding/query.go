@@ -14,6 +14,9 @@ func (queryBinding) Name() string {
 
 func (queryBinding) Bind(req *http.Request, obj any) error {
 	values := req.URL.Query()
+	if EnableFormDisallowUnknownFields {
+		return bindFlatFormStrict(obj, values, "form")
+	}
 	if err := mapForm(obj, values); err != nil {
 		return err
 	}

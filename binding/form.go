@@ -28,6 +28,9 @@ func (formBinding) Bind(req *http.Request, obj any) error {
 	if err := req.ParseMultipartForm(defaultMemory); err != nil && !errors.Is(err, http.ErrNotMultipart) {
 		return err
 	}
+	if EnableFormDisallowUnknownFields {
+		return bindFlatFormStrict(obj, req.Form, "form")
+	}
 	if err := mapForm(obj, req.Form); err != nil {
 		return err
 	}
@@ -42,6 +45,9 @@ func (formPostBinding) Bind(req *http.Request, obj any) error {
 	if err := req.ParseForm(); err != nil {
 		return err
 	}
+	if EnableFormDisallowUnknownFields {
+		return bindFlatFormStrict(obj, req.PostForm, "form")
+	}
 	if err := mapForm(obj, req.PostForm); err != nil {
 		return err
 	}
@@ -55,6 +61,9 @@ func (formMultipartBinding) Name() string {
 func (formMultipartBinding) Bind(req *http.Request, obj any) error {
 	if err := req.ParseMultipartForm(defaultMemory); err != nil {
 		return err
+	}
+	if EnableFormDisallowUnknownFields {
+		return bindMultipartFormStrict(obj, req)
 	}
 	if err := mappingByPtr(obj, (*multipartRequest)(req), "form"); err != nil {
 		return err

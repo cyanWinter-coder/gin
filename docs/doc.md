@@ -969,6 +969,35 @@ $ curl -v -X POST \
 
 Skip-validation: Running the example above using the `curl` command returns an error. This is because the example uses `binding:"required"` for `Password`. If instead, you use `binding:"-"` for `Password`, then it will not return an error when you run the example again.
 
+### Atomic multi-source binding
+
+When one endpoint reads fields from several request sources at once (URL query, form body, request headers and a JSON body), binding them with several `ShouldBind*` calls on the same struct can leave partially assigned values in the destination if a later stage or validation fails. Use `ShouldBindMulti` (or the Must-style `BindMulti`, plus the `ShouldBindAtomic`/`ShouldBindAll` aliases) to converge the whole request into one atomic result: every source is decoded into a detached working copy, tag defaults are filled and the validator runs once; the caller's struct is committed only after everything succeeds. On failure the struct keeps its previous value and the returned error is usually a `binding.FieldErrors` collection of `binding.FieldError` values with stable dotted field paths (`field`), the raw request key (`key`), a kind (`unknown_field`, `invalid_value`, `validation`, `duplicate_key`) and the original message.
+
+When the same field is reachable from multiple sources, the canonical priority is `query < form < header < JSON` (a later source wins). Unknown keys from every source and repeated JSON object keys are reported as diagnosable field errors. The request body is read at most once per request and cached, so reading the raw body first or calling the body-aware binders repeatedly cannot hit a consumed stream; decoding stops when the request context is canceled (for example the client disconnects).
+
+```go
+type CreateRequest struct {
+  Name string `form:"name" json:"name" header:"X-Name" binding:"required"`
+  Age  int    `form:"age" json:"age" binding:"gte=18"`
+}
+
+router.POST("/create", func(c *gin.Context) {
+  var req CreateRequest
+  if err := c.ShouldBindMulti(&req); err != nil {
+    var fieldErrs binding.FieldErrors
+    if errors.As(err, &fieldErrs) {
+      c.JSON(http.StatusBadRequest, gin.H{"errors": fieldErrs})
+      return
+    }
+    c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+    return
+  }
+  c.JSON(http.StatusOK, req)
+})
+```
+
+The single-source binders (`ShouldBindQuery`, `ShouldBindHeader`, `ShouldBindJSON`, ...) keep their historical behavior. Per-request strict variants `ShouldBindStrictForm` / `ShouldBindStrictJSON` (and `binding.StrictForm` / `binding.StrictJSON` with `ShouldBindWith`) reject unknown keys and aggregate all locatable errors; the process-wide `gin.EnableFormDisallowUnknownFields()` switch additionally makes the legacy form/query/multipart binders reject unknown keys.
+
 ### Custom Validators
 
 It is also possible to register custom validators. See the [example code](https://github.com/gin-gonic/examples/tree/master/custom-validation/server.go).
