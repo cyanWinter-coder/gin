@@ -72,6 +72,14 @@ type Context struct {
 	params       *Params
 	skippedNodes *[]skippedNode
 
+	// routeView is the immutable routing generation pinned for the lifetime
+	// of this request. ServeHTTP resolves it once before routing; the whole
+	// dispatch (including the 405 scan and HandleContext re-entry) walks
+	// that view, so a generation publish mid-request never exposes a mix of
+	// old and new trees. Nil means generation 0: the historical mutable
+	// engine.trees captured as a slice header in handleHTTPRequest.
+	routeView *RouteView
+
 	// This mutex protects Keys map.
 	mu sync.RWMutex
 

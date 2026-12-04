@@ -114,6 +114,26 @@ func (group *RouterGroup) handle(httpMethod, relativePath string, handlers Handl
 	return group.returnObj()
 }
 
+// handleMany registers the same relative path for several HTTP methods as a
+// single atomic batch. All method trees are validated up front (via the
+// read-only route validator) and only published after every method passes,
+// so a conflict in one method aborts the whole registration instead of
+// leaving the methods registered earlier in the loop behind.
+func (group *RouterGroup) handleMany(methods []string, relativePath string, handlers ...HandlerFunc) IRoutes {
+	absolutePath := group.calculateAbsolutePath(relativePath)
+
+	routes := make([]routeRegistration, 0, len(methods))
+	for _, method := range methods {
+		routes = append(routes, routeRegistration{
+			method:   method,
+			path:     absolutePath,
+			handlers: group.combineHandlers(handlers),
+		})
+	}
+	group.engine.addRoutes(routes...)
+	return group.returnObj()
+}
+
 // Handle registers a new request handle and middleware with the given path and method.
 // The last handler should be the real handler, the other ones should be middleware that can and should be shared among different routes.
 // See the example code in GitHub.
@@ -179,21 +199,18 @@ func (group *RouterGroup) QUERY(relativePath string, handlers ...HandlerFunc) IR
 
 // Any registers a route that matches all the HTTP methods.
 // GET, POST, PUT, PATCH, HEAD, OPTIONS, DELETE, CONNECT, TRACE, QUERY.
+//
+// All methods are registered as one atomic batch: if any method tree rejects
+// the path, none of the method routes from this call are published.
 func (group *RouterGroup) Any(relativePath string, handlers ...HandlerFunc) IRoutes {
-	for _, method := range anyMethods {
-		group.handle(method, relativePath, handlers)
-	}
-
-	return group.returnObj()
+	return group.handleMany(anyMethods, relativePath, handlers...)
 }
 
 // Match registers a route that matches the specified methods that you declared.
+// The methods are registered as one atomic batch, so a conflict for one
+// method does not leave the other methods partially registered.
 func (group *RouterGroup) Match(methods []string, relativePath string, handlers ...HandlerFunc) IRoutes {
-	for _, method := range methods {
-		group.handle(method, relativePath, handlers)
-	}
-
-	return group.returnObj()
+	return group.handleMany(methods, relativePath, handlers...)
 }
 
 // StaticFile registers a single route in order to serve a single file of the local filesystem.
@@ -217,9 +234,8 @@ func (group *RouterGroup) staticFileHandler(relativePath string, handler Handler
 	if strings.Contains(relativePath, ":") || strings.Contains(relativePath, "*") {
 		panic("URL parameters can not be used when serving a static file")
 	}
-	group.GET(relativePath, handler)
-	group.HEAD(relativePath, handler)
-	return group.returnObj()
+	// GET and HEAD are published atomically as one batch.
+	return group.handleMany([]string{http.MethodGet, http.MethodHead}, relativePath, handler)
 }
 
 // Static serves files from the given file system root.
@@ -243,10 +259,8 @@ func (group *RouterGroup) StaticFS(relativePath string, fs http.FileSystem) IRou
 	handler := group.createStaticHandler(relativePath, fs)
 	urlPattern := path.Join(relativePath, "/*filepath")
 
-	// Register GET and HEAD handlers
-	group.GET(urlPattern, handler)
-	group.HEAD(urlPattern, handler)
-	return group.returnObj()
+	// Register GET and HEAD handlers atomically as one batch.
+	return group.handleMany([]string{http.MethodGet, http.MethodHead}, urlPattern, handler)
 }
 
 func (group *RouterGroup) createStaticHandler(relativePath string, fs http.FileSystem) HandlerFunc {

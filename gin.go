@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin/internal/bytesconv"
@@ -197,8 +198,19 @@ type Engine struct {
 	trees            methodTrees
 	maxParams        uint16
 	maxSections      uint16
-	trustedProxies   []string
-	trustedCIDRs     []*net.IPNet
+	// maxParamsAtomic/maxSectionsAtomic are the concurrency-safe capacity
+	// hints used when pooling Contexts. The plain maxParams/maxSections
+	// fields remain for the historical setup-time registration path and
+	// test helpers; every registration path bumps both.
+	maxParamsAtomic   atomic.Uint32
+	maxSectionsAtomic atomic.Uint32
+	trustedProxies    []string
+	trustedCIDRs      []*net.IPNet
+
+	// routeManager owns the generation-published routing views and the
+	// idempotent change ledger. It is set by New; zero-value Engines get a
+	// lazily initialized manager through Engine.routeMgr().
+	routeManager *routeManager
 }
 
 var _ IRouter = (*Engine)(nil)
@@ -240,8 +252,9 @@ func New(opts ...OptionFunc) *Engine {
 		trustedCIDRs:           defaultTrustedCIDRs,
 	}
 	engine.engine = engine
+	engine.routeManager = newRouteManager(engine)
 	engine.pool.New = func() any {
-		return engine.allocateContext(engine.maxParams)
+		return engine.allocateContext(uint16(engine.maxParamsAtomic.Load()))
 	}
 	return engine.With(opts...)
 }
@@ -265,7 +278,7 @@ func (engine *Engine) Handler() http.Handler {
 
 func (engine *Engine) allocateContext(maxParams uint16) *Context {
 	v := make(Params, 0, maxParams)
-	skippedNodes := make([]skippedNode, 0, engine.maxSections)
+	skippedNodes := make([]skippedNode, 0, int(engine.maxSectionsAtomic.Load()))
 	return &Context{engine: engine, params: &v, skippedNodes: &skippedNodes}
 }
 
@@ -384,37 +397,143 @@ func (engine *Engine) rebuild405Handlers() {
 	engine.allNoMethod = engine.combineHandlers(engine.noMethod)
 }
 
+// routeRegistration is one (method, path, handler chain) unit of a route
+// registration batch. A batch is validated and published atomically by
+// (*Engine).addRoutes.
+type routeRegistration struct {
+	method   string
+	path     string
+	handlers HandlersChain
+}
+
+// addRoute registers a single route. It is a one-item atomic batch: the
+// path is validated against the existing tree before any mutation, so a
+// conflict panic leaves the live tree untouched.
 func (engine *Engine) addRoute(method, path string, handlers HandlersChain) {
-	assert1(path[0] == '/', "path must begin with '/'")
-	assert1(method != "", "HTTP method can not be empty")
-	assert1(len(handlers) > 0, "there must be at least one handler")
+	engine.addRoutes(routeRegistration{method: method, path: path, handlers: handlers})
+}
 
-	debugPrintRoute(method, path, handlers)
+// addRoutes registers a batch of routes atomically.
+//
+// The batch goes through two phases:
+//
+//  1. Validation: every route is walked against the current live trees by
+//     (*node).validateRoute, a read-only dry run of the addRoute insertion
+//     logic. Batch-local duplicate (method, path) entries are rejected as
+//     well. No tree node is mutated in this phase, so any conflict or invalid
+//     pattern aborts the whole batch before a single route is published.
+//  2. Publish: only after every route validates, the routes are inserted with
+//     the regular addRoute algorithm. Validation guarantees these insertions
+//     cannot raise a conflict panic.
+//
+// This makes multi-method registrations such as Any and Match all-or-nothing
+// instead of leaving the methods registered before a mid-loop failure behind.
+//
+// Like the historical addRoute, this function is not concurrency-safe; routes
+// are expected to be registered during startup before the engine serves
+// traffic. The generation-based (*routeManager) change API is the
+// concurrency-safe dynamic path.
+func (engine *Engine) addRoutes(routes ...routeRegistration) {
+	for _, route := range routes {
+		assert1(route.path[0] == '/', "path must begin with '/'")
+		assert1(route.method != "", "HTTP method can not be empty")
+		assert1(len(route.handlers) > 0, "there must be at least one handler")
 
-	root := engine.trees.get(method)
-	if root == nil {
-		root = new(node)
-		root.fullPath = "/"
-		engine.trees = append(engine.trees, methodTree{method: method, root: root})
+		debugPrintRoute(route.method, route.path, route.handlers)
 	}
-	root.addRoute(path, handlers)
 
-	if paramsCount := countParams(path); paramsCount > engine.maxParams {
-		engine.maxParams = paramsCount
+	// Phase 1: validate the whole batch against the live trees.
+	type routeKey struct {
+		method string
+		path   string
+	}
+	seen := make(map[routeKey]struct{}, len(routes))
+	for _, route := range routes {
+		key := routeKey{method: route.method, path: route.path}
+		if _, duplicated := seen[key]; duplicated {
+			panic(routeConflictMessage(
+				"handlers are already registered for path '"+route.path+"'",
+				route.path, route.path, route.path,
+			))
+		}
+		seen[key] = struct{}{}
+
+		probe := engine.trees.get(route.method)
+		if probe == nil {
+			// No method tree yet: an empty root only performs the path
+			// pattern syntax checks.
+			probe = new(node)
+		}
+		probe.validateRoute(route.path)
 	}
 
-	if sectionsCount := countSections(path); sectionsCount > engine.maxSections {
-		engine.maxSections = sectionsCount
+	// Phase 2: publish the validated batch.
+	for _, route := range routes {
+		root := engine.trees.get(route.method)
+		if root == nil {
+			root = new(node)
+			root.fullPath = "/"
+			engine.trees = append(engine.trees, methodTree{method: route.method, root: root})
+		}
+		root.addRoute(route.path, route.handlers)
+	}
+
+	// Update the pooled-context sizing metadata from the committed paths.
+	for _, route := range routes {
+		engine.bumpRouteLimits(countParams(route.path), countSections(route.path))
+	}
+}
+
+// bumpRouteLimits raises the pooled-context capacity hints. The plain fields
+// keep the historical readers (for example CreateTestContextOnly) working;
+// the atomic fields are what pool allocation reads on the serving hot path so
+// a dynamic generation publish never races a context allocation.
+func (engine *Engine) bumpRouteLimits(params, sections uint16) {
+	if params > engine.maxParams {
+		engine.maxParams = params
+	}
+	if sections > engine.maxSections {
+		engine.maxSections = sections
+	}
+	for {
+		old := engine.maxParamsAtomic.Load()
+		if uint32(params) <= old || engine.maxParamsAtomic.CompareAndSwap(old, uint32(params)) {
+			break
+		}
+	}
+	for {
+		old := engine.maxSectionsAtomic.Load()
+		if uint32(sections) <= old || engine.maxSectionsAtomic.CompareAndSwap(old, uint32(sections)) {
+			break
+		}
 	}
 }
 
 // Routes returns a slice of registered routes, including some useful information, such as:
 // the http method, path, and the handler name.
+//
+// When a generation-published route change has been applied, the returned
+// table is the current published view (which includes every route inherited
+// from generation 0 plus the change); otherwise it is the historical live
+// tree table.
 func (engine *Engine) Routes() (routes RoutesInfo) {
-	for _, tree := range engine.trees {
+	for _, tree := range engine.activeTrees() {
 		routes = iterate("", tree.method, routes, tree.root)
 	}
 	return routes
+}
+
+// activeTrees returns the routing tables visible to NEW requests at this
+// instant. Once a route generation has been published the immutable view
+// owns the tables; before the first publish the historical mutable
+// engine.trees are used directly, preserving the pre-generation behavior.
+func (engine *Engine) activeTrees() methodTrees {
+	if m := engine.routeManager; m != nil {
+		if view := m.current.Load(); view != nil {
+			return view.trees
+		}
+	}
+	return engine.trees
 }
 
 func iterate(path, method string, routes RoutesInfo, root *node) RoutesInfo {
@@ -697,7 +816,13 @@ func (engine *Engine) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	c.writermem.reset(w)
 	c.Request = req
 	c.reset()
-
+	// Pin the routing view for this request exactly once. The atomic load
+	// pairs with the manager's atomic pointer store: the request either
+	// observes the complete old view or the complete new view, never a
+	// half-published tree.
+	if m := engine.routeManager; m != nil {
+		c.routeView = m.current.Load()
+	}
 	engine.handleHTTPRequest(c)
 
 	engine.pool.Put(c)
@@ -733,8 +858,14 @@ func (engine *Engine) handleHTTPRequest(c *Context) {
 		rPath = cleanPath(rPath)
 	}
 
-	// Find root of the tree for the given HTTP method
+	// Find root of the tree for the given HTTP method. The table is captured
+	// once from the request-pinned view (or the generation-0 legacy table),
+	// so the main lookup and the 405 scan below walk the same complete
+	// generation even if a publish happens concurrently.
 	t := engine.trees
+	if c.routeView != nil {
+		t = c.routeView.trees
+	}
 	for i, tl := 0, len(t); i < tl; i++ {
 		if t[i].method != httpMethod {
 			continue
@@ -768,7 +899,7 @@ func (engine *Engine) handleHTTPRequest(c *Context) {
 		// According to RFC 7231 section 6.5.5, MUST generate an Allow header field in response
 		// containing a list of the target resource's currently supported methods.
 		allowed := make([]string, 0, len(t)-1)
-		for _, tree := range engine.trees {
+		for _, tree := range t {
 			if tree.method == httpMethod {
 				continue
 			}

@@ -77,6 +77,27 @@ func (n *node) addChild(child *node) {
 	}
 }
 
+// routeConflictMessage augments the historical conflict wording (kept as the
+// message prefix so existing panic assertions and log parsers keep matching)
+// with the two original path patterns of the registrations that collided.
+// existingFallback is used when the conflicting node does not record its own
+// original full path.
+func routeConflictMessage(legacy, newPath, existingPath, existingFallback string) string {
+	existing := existingPath
+	if existing == "" {
+		existing = existingFallback
+	}
+	if newPath == "" && existing == "" {
+		return legacy
+	}
+	return legacy + " (conflicting routes: new path " + quoteRoutePath(newPath) +
+		", existing path " + quoteRoutePath(existing) + ")"
+}
+
+func quoteRoutePath(p string) string {
+	return `"` + strings.ReplaceAll(p, `"`, `\"`) + `"`
+}
+
 func countParams(path string) uint16 {
 	colons := strings.Count(path, ":")
 	stars := strings.Count(path, "*")
@@ -227,11 +248,13 @@ walk:
 					pathSeg, _, _ = strings.Cut(pathSeg, "/")
 				}
 				prefix := fullPath[:strings.Index(fullPath, pathSeg)] + n.path
-				panic("'" + pathSeg +
-					"' in new path '" + fullPath +
-					"' conflicts with existing wildcard '" + n.path +
-					"' in existing prefix '" + prefix +
-					"'")
+				panic(routeConflictMessage(
+					"'"+pathSeg+
+						"' in new path '"+fullPath+
+						"' conflicts with existing wildcard '"+n.path+
+						"' in existing prefix '"+prefix+"'",
+					fullPath, n.fullPath, prefix,
+				))
 			}
 
 			n.insertChild(path, fullPath, handlers)
@@ -240,10 +263,215 @@ walk:
 
 		// Otherwise add handle to current node
 		if n.handlers != nil {
-			panic("handlers are already registered for path '" + fullPath + "'")
+			panic(routeConflictMessage(
+				"handlers are already registered for path '"+fullPath+"'",
+				fullPath, n.fullPath, fullPath,
+			))
 		}
 		n.handlers = handlers
 		n.fullPath = fullPath
+		return
+	}
+}
+
+// validateRoute is a read-only dry run of addRoute for the given original
+// path. It walks the existing tree using the same prefix/child/wildcard
+// decisions as addRoute and raises the same conflict or pattern panics, but
+// never mutates a node. Callers use it to validate a registration batch
+// before publishing any of its routes.
+//
+// The few structural changes that addRoute performs mid-walk (edge splits and
+// fresh insertion children) are emulated with local node copies so the
+// decision flow stays identical while the live tree remains untouched.
+func (n *node) validateRoute(fullPath string) {
+	path := fullPath
+
+	// Empty tree: only the path-pattern checks in insertChild can fail.
+	if len(n.path) == 0 && len(n.children) == 0 {
+		n.validateInsertChild(path, fullPath)
+		return
+	}
+
+walk:
+	for {
+		// Find the longest common prefix.
+		i := longestCommonPrefix(path, n.path)
+
+		// Emulate an edge split on a local copy. The synthetic suffix node
+		// mirrors the child that addRoute would create from n.path[i:].
+		cur := n
+		if i < len(n.path) {
+			suffix := &node{
+				path:      n.path[i:],
+				wildChild: n.wildChild,
+				nType:     static,
+				indices:   n.indices,
+				children:  n.children,
+				handlers:  n.handlers,
+				priority:  n.priority - 1,
+				fullPath:  n.fullPath,
+			}
+			local := *n
+			local.children = []*node{suffix}
+			// []byte for proper unicode char conversion, see #65
+			local.indices = bytesconv.BytesToString([]byte{n.path[i]})
+			local.path = path[:i]
+			local.handlers = nil
+			local.wildChild = false
+			cur = &local
+		}
+
+		// Make new node a child of this node
+		if i < len(path) {
+			path = path[i:]
+			c := path[0]
+
+			// '/' after param
+			if cur.nType == param && c == '/' && len(cur.children) == 1 {
+				n = cur.children[0]
+				continue walk
+			}
+
+			// Check if a child with the next path byte exists
+			matched := -1
+			for j, mc := range []byte(cur.indices) {
+				if c == mc {
+					matched = j
+					break
+				}
+			}
+			if matched >= 0 {
+				n = cur.children[matched]
+				continue walk
+			}
+
+			// Otherwise insert it
+			if c != ':' && c != '*' && cur.nType != catchAll {
+				// addRoute creates a fresh empty child and runs
+				// insertChild on it with the remaining path; the fresh
+				// child has no existing state to conflict with.
+				child := &node{fullPath: fullPath}
+				child.validateInsertChild(path, fullPath)
+				return
+			}
+
+			if cur.wildChild {
+				// inserting a wildcard node, check whether it conflicts
+				// with the existing wildcard kept at the end of children.
+				wild := cur.children[len(cur.children)-1]
+
+				// Check if the wildcard matches
+				if len(path) >= len(wild.path) && wild.path == path[:len(wild.path)] &&
+					// Adding a child to a catchAll is not possible
+					wild.nType != catchAll &&
+					// Check for longer wildcard, e.g. :name and :names
+					(len(wild.path) >= len(path) || path[len(wild.path)] == '/') {
+					n = wild
+					continue walk
+				}
+
+				// Wildcard conflict
+				pathSeg := path
+				if wild.nType != catchAll {
+					pathSeg, _, _ = strings.Cut(pathSeg, "/")
+				}
+				prefix := fullPath[:strings.Index(fullPath, pathSeg)] + wild.path
+				panic(routeConflictMessage(
+					"'"+pathSeg+
+						"' in new path '"+fullPath+
+						"' conflicts with existing wildcard '"+wild.path+
+						"' in existing prefix '"+prefix+"'",
+					fullPath, wild.fullPath, prefix,
+				))
+			}
+
+			// No static index matched and no wildcard child to merge with:
+			// addRoute would call insertChild on the current node.
+			cur.validateInsertChild(path, fullPath)
+			return
+		}
+
+		// Path exhausted at the current node: a handler already registered
+		// there is a duplicate registration conflict.
+		if cur.handlers != nil {
+			panic(routeConflictMessage(
+				"handlers are already registered for path '"+fullPath+"'",
+				fullPath, cur.fullPath, fullPath,
+			))
+		}
+		return
+	}
+}
+
+// validateInsertChild is the read-only counterpart of insertChild. It checks
+// the same wildcard naming/position rules and the catch-all-vs-static-segment
+// conflict without building or mutating any node.
+func (n *node) validateInsertChild(path string, fullPath string) {
+	for {
+		// findWildcard panics on an invalid escape sequence, which is the
+		// same failure addRoute would raise.
+		wildcard, i, valid := findWildcard(path)
+		if i < 0 { // No wildcard found
+			return
+		}
+
+		// The wildcard name must only contain one ':' or '*' character
+		if !valid {
+			panic("only one wildcard per path segment is allowed, has: '" +
+				wildcard + "' in path '" + fullPath + "'")
+		}
+
+		// check if the wildcard has a name
+		if len(wildcard) < 2 {
+			panic("wildcards must be named with a non-empty name in path '" + fullPath + "'")
+		}
+
+		if wildcard[0] == ':' { // param
+			if i > 0 {
+				path = path[i:]
+			}
+
+			// If the path doesn't end with the wildcard, another subpath
+			// starting with '/' follows. addRoute descends into a fresh
+			// empty continuation child; emulate that receiver for the
+			// next parse iteration.
+			if len(wildcard) < len(path) {
+				path = path[len(wildcard):]
+				n = &node{fullPath: fullPath}
+				continue
+			}
+
+			// The param is the final segment and would carry the handler.
+			return
+		}
+
+		// catchAll
+		if i+len(wildcard) != len(path) {
+			panic("catch-all routes are only allowed at the end of the path in path '" + fullPath + "'")
+		}
+
+		if len(n.path) > 0 && n.path[len(n.path)-1] == '/' {
+			pathSeg := ""
+			existingPath := ""
+			if len(n.children) != 0 {
+				pathSeg, _, _ = strings.Cut(n.children[0].path, "/")
+				existingPath = n.children[0].fullPath
+			}
+			existingPrefix := n.path + pathSeg
+			panic(routeConflictMessage(
+				"catch-all wildcard '"+path+
+					"' in new path '"+fullPath+
+					"' conflicts with existing path segment '"+pathSeg+
+					"' in existing prefix '"+existingPrefix+"'",
+				fullPath, existingPath, existingPrefix,
+			))
+		}
+
+		// currently fixed width 1 for '/'
+		i--
+		if i < 0 || path[i] != '/' {
+			panic("no / before catch-all in path '" + fullPath + "'")
+		}
 		return
 	}
 }
@@ -347,14 +575,19 @@ func (n *node) insertChild(path string, fullPath string, handlers HandlersChain)
 
 		if len(n.path) > 0 && n.path[len(n.path)-1] == '/' {
 			pathSeg := ""
+			existingPath := ""
 			if len(n.children) != 0 {
 				pathSeg, _, _ = strings.Cut(n.children[0].path, "/")
+				existingPath = n.children[0].fullPath
 			}
-			panic("catch-all wildcard '" + path +
-				"' in new path '" + fullPath +
-				"' conflicts with existing path segment '" + pathSeg +
-				"' in existing prefix '" + n.path + pathSeg +
-				"'")
+			existingPrefix := n.path + pathSeg
+			panic(routeConflictMessage(
+				"catch-all wildcard '"+path+
+					"' in new path '"+fullPath+
+					"' conflicts with existing path segment '"+pathSeg+
+					"' in existing prefix '"+existingPrefix+"'",
+				fullPath, existingPath, existingPrefix,
+			))
 		}
 
 		// currently fixed width 1 for '/'

@@ -410,6 +410,72 @@ func main() {
 }
 ```
 
+### Atomic dynamic group changes (routing generations)
+
+The classic `GET`/`POST`/`Group` registration calls mutate the live route
+trees and are intended for startup configuration. For adding or removing a
+whole group of routes while the server is already serving traffic, use the
+generation-published change API. A change is fully validated (methods, paths,
+wildcard syntax and every tree conflict) and staged on a private routing
+table first; only after it builds successfully is the complete new table
+published with one atomic pointer swap as a new **route generation**.
+
+Each request pins the `RouteView` it resolved at start, so in-flight
+requests keep using the complete old view while new requests see either the
+complete old view or the complete new view — never a mixed half-built tree.
+A failed or canceled change leaves the confirmed generation fully usable and
+returns a `*gin.RouteConflictError` that names both colliding routes.
+
+```go
+ctx := context.Background()
+v1 := router.Group("/api/v1", authMiddleware)
+
+result, err := v1.Change("add-orders-v2"). // stable idempotency key
+    GET("/orders", listOrders).
+    POST("/orders", createOrder).
+    DELETE("/orders/:id", deleteOrder).
+    Remove("GET", "/legacy-orders").       // remove a route of the group
+    Reason("orders API v2 rollout").
+    Apply(ctx)
+
+switch {
+case err != nil:
+    var conflict *gin.RouteConflictError
+    if errors.As(err, &conflict) {
+        // conflict.Path / conflict.ExistingPath point at the two sources
+        log.Printf("route conflict: %v", conflict)
+    } else if errors.Is(err, gin.ErrRouteChangeCanceled) {
+        // canceled before publish; the old routes are still serving
+    }
+default:
+    // result.Status is gin.ChangeStatusCommitted (new generation
+    // result.Generation) or gin.ChangeStatusDuplicate when the same
+    // idempotency key/content was already applied.
+    log.Printf("routes published as generation %d (%s)",
+        result.Generation, result.Status)
+}
+```
+
+Submitting the same change again (same `ID`, or identical content with no ID)
+is idempotent: it returns `gin.ChangeStatusDuplicate` with the original
+generation instead of registering the routes twice. Every terminal outcome
+is kept in an in-memory ledger, so a caller that lost the response can recover
+it:
+
+```go
+if rec, ok := router.RouteChangeResult("add-orders-v2"); ok {
+    // rec.Status is committed / duplicate / canceled / failed
+    _ = rec.Generation
+}
+router.CancelRouteChange("some-long-running-change") // cooperative cancel
+router.CurrentRouteGeneration()                       // latest visible generation
+```
+
+The old registration style keeps working unchanged, and routes registered
+before the first generation change are inherited into the new view, including
+their group middleware chains, `404`/`405` handling and trailing-slash
+redirect behavior.
+
 ### Redirects
 
 Issuing a HTTP redirect is easy. Both internal and external locations are supported.
