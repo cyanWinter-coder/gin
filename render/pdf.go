@@ -4,7 +4,10 @@
 
 package render
 
-import "net/http"
+import (
+	"bytes"
+	"net/http"
+)
 
 // PDF contains the given PDF binary data.
 type PDF struct {
@@ -17,6 +20,14 @@ var pdfContentType = []string{"application/pdf"}
 func (r PDF) Render(w http.ResponseWriter) error {
 	r.WriteContentType(w)
 	_, err := w.Write(r.Data)
+	return err
+}
+
+// PreRender (PDF) stages the full representation into buf without committing
+// anything to the client.
+func (r PDF) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+	_, err := buf.Write(r.Data)
 	return err
 }
 

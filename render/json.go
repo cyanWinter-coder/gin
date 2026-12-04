@@ -58,6 +58,18 @@ func (r JSON) Render(w http.ResponseWriter) error {
 	return WriteJSON(w, r.Data)
 }
 
+// PreRender (JSON) encodes the full JSON representation into buf without
+// committing anything to the client.
+func (r JSON) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	writeContentType(w, jsonContentType)
+	jsonBytes, err := json.API.Marshal(r.Data)
+	if err != nil {
+		return err
+	}
+	_, err = buf.Write(jsonBytes)
+	return err
+}
+
 // WriteContentType (JSON) writes JSON ContentType.
 func (r JSON) WriteContentType(w http.ResponseWriter) {
 	writeContentType(w, jsonContentType)
@@ -85,6 +97,18 @@ func (r IndentedJSON) Render(w http.ResponseWriter) error {
 	return err
 }
 
+// PreRender (IndentedJSON) encodes the full representation into buf without
+// committing anything to the client.
+func (r IndentedJSON) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+	jsonBytes, err := json.API.MarshalIndent(r.Data, "", "    ")
+	if err != nil {
+		return err
+	}
+	_, err = buf.Write(jsonBytes)
+	return err
+}
+
 // WriteContentType (IndentedJSON) writes JSON ContentType.
 func (r IndentedJSON) WriteContentType(w http.ResponseWriter) {
 	writeContentType(w, jsonContentType)
@@ -105,6 +129,25 @@ func (r SecureJSON) Render(w http.ResponseWriter) error {
 		}
 	}
 	_, err = w.Write(jsonBytes)
+	return err
+}
+
+// PreRender (SecureJSON) encodes the full representation into buf without
+// committing anything to the client.
+func (r SecureJSON) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+	jsonBytes, err := json.API.Marshal(r.Data)
+	if err != nil {
+		return err
+	}
+	// if the jsonBytes is array values
+	if bytes.HasPrefix(jsonBytes, bytesconv.StringToBytes("[")) && bytes.HasSuffix(jsonBytes,
+		bytesconv.StringToBytes("]")) {
+		if _, err = buf.WriteString(r.Prefix); err != nil {
+			return err
+		}
+	}
+	_, err = buf.Write(jsonBytes)
 	return err
 }
 
@@ -146,6 +189,40 @@ func (r JsonpJSON) Render(w http.ResponseWriter) (err error) {
 	return nil
 }
 
+// PreRender (JsonpJSON) encodes the full representation into buf without
+// committing anything to the client.
+func (r JsonpJSON) PreRender(w http.ResponseWriter, buf *bytes.Buffer) (err error) {
+	r.WriteContentType(w)
+	ret, err := json.API.Marshal(r.Data)
+	if err != nil {
+		return err
+	}
+
+	if r.Callback == "" {
+		_, err = buf.Write(ret)
+		return err
+	}
+
+	callback := template.JSEscapeString(r.Callback)
+	if _, err = buf.WriteString(callback); err != nil {
+		return err
+	}
+
+	if err = buf.WriteByte('('); err != nil {
+		return err
+	}
+
+	if _, err = buf.Write(ret); err != nil {
+		return err
+	}
+
+	if _, err = buf.WriteString(");"); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 // WriteContentType (JsonpJSON) writes Javascript ContentType.
 func (r JsonpJSON) WriteContentType(w http.ResponseWriter) {
 	writeContentType(w, jsonpContentType)
@@ -175,6 +252,31 @@ func (r AsciiJSON) Render(w http.ResponseWriter) error {
 	return err
 }
 
+// PreRender (AsciiJSON) encodes the full representation into buf without
+// committing anything to the client.
+func (r AsciiJSON) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+	ret, err := json.API.Marshal(r.Data)
+	if err != nil {
+		return err
+	}
+
+	var buffer bytes.Buffer
+	escapeBuf := make([]byte, 0, 6) // Preallocate 6 bytes for Unicode escape sequences
+
+	for _, r := range bytesconv.BytesToString(ret) {
+		if r > unicode.MaxASCII {
+			escapeBuf = fmt.Appendf(escapeBuf[:0], "\\u%04x", r) // Reuse escapeBuf
+			buffer.Write(escapeBuf)
+		} else {
+			buffer.WriteByte(byte(r))
+		}
+	}
+
+	_, err = buf.Write(buffer.Bytes())
+	return err
+}
+
 // WriteContentType (AsciiJSON) writes JSON ContentType.
 func (r AsciiJSON) WriteContentType(w http.ResponseWriter) {
 	writeContentType(w, jsonASCIIContentType)
@@ -184,6 +286,15 @@ func (r AsciiJSON) WriteContentType(w http.ResponseWriter) {
 func (r PureJSON) Render(w http.ResponseWriter) error {
 	r.WriteContentType(w)
 	encoder := json.API.NewEncoder(w)
+	encoder.SetEscapeHTML(false)
+	return encoder.Encode(r.Data)
+}
+
+// PreRender (PureJSON) encodes the full representation into buf without
+// committing anything to the client.
+func (r PureJSON) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+	encoder := json.API.NewEncoder(buf)
 	encoder.SetEscapeHTML(false)
 	return encoder.Encode(r.Data)
 }

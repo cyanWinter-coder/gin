@@ -5,6 +5,7 @@
 package render
 
 import (
+	"bytes"
 	"net/http"
 
 	"github.com/goccy/go-yaml"
@@ -27,6 +28,20 @@ func (r YAML) Render(w http.ResponseWriter) error {
 	}
 
 	_, err = w.Write(bytes)
+	return err
+}
+
+// PreRender (YAML) encodes the full representation into buf without
+// committing anything to the client.
+func (r YAML) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+
+	encoded, err := yaml.Marshal(r.Data)
+	if err != nil {
+		return err
+	}
+
+	_, err = buf.Write(encoded)
 	return err
 }
 

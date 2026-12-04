@@ -1371,38 +1371,57 @@ func TestContextRenderHTML(t *testing.T) {
 
 func TestContextRenderHTMLWithoutRenderer(t *testing.T) {
 	tests := []struct {
-		name           string
-		method         string
-		status         int
-		wantErrors     []string
-		wantAborted    bool
-		wantNextCalled bool
+		name            string
+		method          string
+		status          int
+		wantStatus      int
+		wantContentType string
+		wantBody        string
+		wantErrors      []string
+		wantAborted     bool
+		wantNextCalled  bool
 	}{
 		{
-			name:        "body allowed",
-			method:      http.MethodGet,
-			status:      http.StatusAccepted,
-			wantErrors:  []string{"html renderer is not configured"},
-			wantAborted: true,
+			// Encoding fails before the response is committed, so the
+			// intended status is replaced by the uniform safe error
+			// representation instead of leaving an empty 202.
+			name:            "body allowed",
+			method:          http.MethodGet,
+			status:          http.StatusAccepted,
+			wantStatus:      http.StatusInternalServerError,
+			wantContentType: "text/plain; charset=utf-8",
+			wantBody:        "Internal Server Error\n",
+			wantErrors:      []string{"html renderer is not configured"},
+			wantAborted:     true,
 		},
 		{
-			name:           "no content",
-			method:         http.MethodGet,
-			status:         http.StatusNoContent,
-			wantNextCalled: true,
+			name:            "no content",
+			method:          http.MethodGet,
+			status:          http.StatusNoContent,
+			wantStatus:      http.StatusNoContent,
+			wantContentType: "text/html; charset=utf-8",
+			wantNextCalled:  true,
 		},
 		{
-			name:           "not modified",
-			method:         http.MethodGet,
-			status:         http.StatusNotModified,
-			wantNextCalled: true,
+			name:            "not modified",
+			method:          http.MethodGet,
+			status:          http.StatusNotModified,
+			wantStatus:      http.StatusNotModified,
+			wantContentType: "text/html; charset=utf-8",
+			wantNextCalled:  true,
 		},
 		{
-			name:        "head",
-			method:      http.MethodHead,
-			status:      http.StatusOK,
-			wantErrors:  []string{"html renderer is not configured"},
-			wantAborted: true,
+			// HEAD still runs the encodability check: a failing
+			// representation is replaced by the safe error response. The
+			// production http.Server strips the body for HEAD itself.
+			name:            "head",
+			method:          http.MethodHead,
+			status:          http.StatusOK,
+			wantStatus:      http.StatusInternalServerError,
+			wantContentType: "text/plain; charset=utf-8",
+			wantBody:        "Internal Server Error\n",
+			wantErrors:      []string{"html renderer is not configured"},
+			wantAborted:     true,
 		},
 	}
 
@@ -1435,12 +1454,12 @@ func TestContextRenderHTMLWithoutRenderer(t *testing.T) {
 				router.ServeHTTP(w, req)
 			})
 
-			assert.Equal(t, tt.status, w.Code)
-			assert.Equal(t, "text/html; charset=utf-8", w.Header().Get("Content-Type"))
+			assert.Equal(t, tt.wantStatus, w.Code)
+			assert.Equal(t, tt.wantContentType, w.Header().Get("Content-Type"))
 			assert.Equal(t, tt.wantErrors, contextErrors)
 			assert.Equal(t, tt.wantAborted, contextAborted)
 			assert.Equal(t, tt.wantNextCalled, nextHandlerCalled)
-			assert.Empty(t, w.Body.String())
+			assert.Equal(t, tt.wantBody, w.Body.String())
 		})
 	}
 }

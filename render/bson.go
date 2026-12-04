@@ -5,6 +5,7 @@
 package render
 
 import (
+	"bytes"
 	"net/http"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -25,6 +26,20 @@ func (r BSON) Render(w http.ResponseWriter) error {
 	if err == nil {
 		_, err = w.Write(bytes)
 	}
+	return err
+}
+
+// PreRender (BSON) encodes the full representation into buf without
+// committing anything to the client.
+func (r BSON) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+
+	encoded, err := bson.Marshal(&r.Data)
+	if err != nil {
+		return err
+	}
+
+	_, err = buf.Write(encoded)
 	return err
 }
 

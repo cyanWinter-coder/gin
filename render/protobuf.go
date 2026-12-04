@@ -5,6 +5,7 @@
 package render
 
 import (
+	"bytes"
 	"net/http"
 
 	"google.golang.org/protobuf/proto"
@@ -27,6 +28,20 @@ func (r ProtoBuf) Render(w http.ResponseWriter) error {
 	}
 
 	_, err = w.Write(bytes)
+	return err
+}
+
+// PreRender (ProtoBuf) encodes the full representation into buf without
+// committing anything to the client.
+func (r ProtoBuf) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+
+	encoded, err := proto.Marshal(r.Data.(proto.Message))
+	if err != nil {
+		return err
+	}
+
+	_, err = buf.Write(encoded)
 	return err
 }
 

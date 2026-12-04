@@ -32,6 +32,11 @@ func (r Reader) Render(w http.ResponseWriter) (err error) {
 	return
 }
 
+// StreamRender marks Reader as a streaming renderer: its data is copied
+// directly to the connection and cannot be pre-encoded. A failure mid-copy
+// therefore leaves a partially written, already committed response.
+func (Reader) StreamRender() {}
+
 // WriteContentType (Reader) writes custom ContentType.
 func (r Reader) WriteContentType(w http.ResponseWriter) {
 	writeContentType(w, []string{r.ContentType})

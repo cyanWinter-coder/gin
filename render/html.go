@@ -5,6 +5,7 @@
 package render
 
 import (
+	"bytes"
 	"errors"
 	"html/template"
 	"net/http"
@@ -99,6 +100,20 @@ func (r HTML) Render(w http.ResponseWriter) error {
 		return r.Template.Execute(w, r.Data)
 	}
 	return r.Template.ExecuteTemplate(w, r.Name, r.Data)
+}
+
+// PreRender (HTML) executes the template into buf without committing anything
+// to the client, so a template error can be replaced by a safe response.
+func (r HTML) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+	if r.Template == nil {
+		return errHTMLRendererNotConfigured
+	}
+
+	if r.Name == "" {
+		return r.Template.Execute(buf, r.Data)
+	}
+	return r.Template.ExecuteTemplate(buf, r.Name, r.Data)
 }
 
 // WriteContentType (HTML) writes HTML ContentType.

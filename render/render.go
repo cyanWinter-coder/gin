@@ -34,6 +34,25 @@ var (
 	_ Render     = (*PDF)(nil)
 )
 
+var (
+	_ PreRender    = JSON{}
+	_ PreRender    = IndentedJSON{}
+	_ PreRender    = SecureJSON{}
+	_ PreRender    = JsonpJSON{}
+	_ PreRender    = AsciiJSON{}
+	_ PreRender    = PureJSON{}
+	_ PreRender    = XML{}
+	_ PreRender    = YAML{}
+	_ PreRender    = TOML{}
+	_ PreRender    = ProtoBuf{}
+	_ PreRender    = BSON{}
+	_ PreRender    = HTML{}
+	_ PreRender    = String{}
+	_ PreRender    = Data{}
+	_ PreRender    = PDF{}
+	_ StreamRender = Reader{}
+)
+
 func writeContentType(w http.ResponseWriter, value []string) {
 	header := w.Header()
 	if val := header["Content-Type"]; len(val) == 0 {

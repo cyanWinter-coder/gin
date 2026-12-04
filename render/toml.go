@@ -5,6 +5,7 @@
 package render
 
 import (
+	"bytes"
 	"net/http"
 
 	"github.com/pelletier/go-toml/v2"
@@ -27,6 +28,20 @@ func (r TOML) Render(w http.ResponseWriter) error {
 	}
 
 	_, err = w.Write(bytes)
+	return err
+}
+
+// PreRender (TOML) encodes the full representation into buf without
+// committing anything to the client.
+func (r TOML) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+
+	encoded, err := toml.Marshal(r.Data)
+	if err != nil {
+		return err
+	}
+
+	_, err = buf.Write(encoded)
 	return err
 }
 

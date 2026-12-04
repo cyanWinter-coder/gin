@@ -5,6 +5,7 @@
 package render
 
 import (
+	"bytes"
 	"encoding/xml"
 	"net/http"
 )
@@ -20,6 +21,13 @@ var xmlContentType = []string{"application/xml; charset=utf-8"}
 func (r XML) Render(w http.ResponseWriter) error {
 	r.WriteContentType(w)
 	return xml.NewEncoder(w).Encode(r.Data)
+}
+
+// PreRender (XML) encodes the full representation into buf without committing
+// anything to the client.
+func (r XML) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+	return xml.NewEncoder(buf).Encode(r.Data)
 }
 
 // WriteContentType (XML) writes XML ContentType for response.

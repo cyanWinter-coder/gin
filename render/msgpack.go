@@ -7,6 +7,7 @@
 package render
 
 import (
+	"bytes"
 	"net/http"
 
 	"github.com/ugorji/go/codec"
@@ -15,7 +16,8 @@ import (
 // Check interface implemented here to support go build tag nomsgpack.
 // See: https://github.com/gin-gonic/gin/pull/1852/
 var (
-	_ Render = MsgPack{}
+	_ Render    = MsgPack{}
+	_ PreRender = MsgPack{}
 )
 
 // MsgPack contains the given interface object.
@@ -33,6 +35,14 @@ func (r MsgPack) WriteContentType(w http.ResponseWriter) {
 // Render (MsgPack) encodes the given interface object and writes data with custom ContentType.
 func (r MsgPack) Render(w http.ResponseWriter) error {
 	return WriteMsgPack(w, r.Data)
+}
+
+// PreRender (MsgPack) encodes the full representation into buf without
+// committing anything to the client.
+func (r MsgPack) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	r.WriteContentType(w)
+	var mh codec.MsgpackHandle
+	return codec.NewEncoder(buf, &mh).Encode(r.Data)
 }
 
 // WriteMsgPack writes MsgPack ContentType and encodes the given interface object.

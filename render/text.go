@@ -5,6 +5,7 @@
 package render
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 
@@ -22,6 +23,18 @@ var plainContentType = []string{"text/plain; charset=utf-8"}
 // Render (String) writes data with custom ContentType.
 func (r String) Render(w http.ResponseWriter) error {
 	return WriteString(w, r.Format, r.Data)
+}
+
+// PreRender (String) formats the full representation into buf without
+// committing anything to the client.
+func (r String) PreRender(w http.ResponseWriter, buf *bytes.Buffer) error {
+	writeContentType(w, plainContentType)
+	if len(r.Data) > 0 {
+		_, err := fmt.Fprintf(buf, r.Format, r.Data...)
+		return err
+	}
+	_, err := buf.Write(bytesconv.StringToBytes(r.Format))
+	return err
 }
 
 // WriteContentType (String) writes Plain ContentType.

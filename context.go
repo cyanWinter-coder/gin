@@ -1198,19 +1198,32 @@ func (c *Context) Cookie(name string) (string, error) {
 }
 
 // Render writes the response headers and calls render.Render to render data.
+//
+// Renderers implementing render.PreRender are fully encoded before anything
+// is committed, so an encoding failure is replaced by a uniform safe error
+// response instead of leaving a partial body. Renderers implementing
+// render.StreamRender are committed directly; a mid-stream failure preserves
+// the original status and partial body. Other (external) renderers keep the
+// legacy commit semantics.
+//
+// The observable outcome, including buffer release, is available through
+// RenderResult.
 func (c *Context) Render(code int, r render.Render) {
-	c.Status(code)
+	result := c.RenderResult(code, r)
+	result.Release()
+}
 
-	if !bodyAllowedForStatus(code) {
-		r.WriteContentType(c.Writer)
-		c.Writer.WriteHeaderNow()
-		return
-	}
-
-	if err := r.Render(c.Writer); err != nil {
-		// Pushing error to c.Errors
-		_ = c.Error(err)
-		c.Abort()
+// RenderResult behaves like Render but returns an observable RenderResult by
+// value. The caller is responsible for calling Release on the returned
+// result; it is safe to defer and idempotent.
+func (c *Context) RenderResult(code int, r render.Render) RenderResult {
+	switch renderer := r.(type) {
+	case render.PreRender:
+		return c.renderBuffered(code, renderer)
+	case render.StreamRender:
+		return c.renderStreaming(code, renderer)
+	default:
+		return c.renderLegacy(code, r)
 	}
 }
 
@@ -1416,37 +1429,66 @@ type Negotiate struct {
 
 // Negotiate calls different Render according to acceptable Accept format.
 func (c *Context) Negotiate(code int, config Negotiate) {
+	result := c.NegotiateResult(code, config)
+	result.Release()
+}
+
+// NegotiateResult behaves like Negotiate but returns an observable
+// RenderResult describing success, failure or cancellation. The caller is
+// responsible for calling Release on the returned result; it is safe to
+// defer and idempotent.
+//
+// The representation is selected and fully encoded before any status code or
+// body byte is committed, so an encoding failure produces a single uniform
+// error response rather than a partial 200 followed by an error page.
+func (c *Context) NegotiateResult(code int, config Negotiate) RenderResult {
 	switch c.NegotiateFormat(config.Offered...) {
 	case binding.MIMEJSON:
 		data := chooseData(config.JSONData, config.Data)
-		c.JSON(code, data)
+		return c.RenderResult(code, render.JSON{Data: data})
 
 	case binding.MIMEHTML:
 		data := chooseData(config.HTMLData, config.Data)
-		c.HTML(code, config.HTMLName, data)
+		if c.engine.HTMLRender == nil {
+			return c.RenderResult(code, render.HTML{})
+		}
+		return c.RenderResult(code, c.engine.HTMLRender.Instance(config.HTMLName, data))
 
 	case binding.MIMEXML:
 		data := chooseData(config.XMLData, config.Data)
-		c.XML(code, data)
+		return c.RenderResult(code, render.XML{Data: data})
 
 	case binding.MIMEYAML, binding.MIMEYAML2:
 		data := chooseData(config.YAMLData, config.Data)
-		c.YAML(code, data)
+		return c.RenderResult(code, render.YAML{Data: data})
 
 	case binding.MIMETOML:
 		data := chooseData(config.TOMLData, config.Data)
-		c.TOML(code, data)
+		return c.RenderResult(code, render.TOML{Data: data})
 
 	case binding.MIMEPROTOBUF:
 		data := chooseData(config.PROTOBUFData, config.Data)
-		c.ProtoBuf(code, data)
+		return c.RenderResult(code, render.ProtoBuf{Data: data})
 
 	case binding.MIMEBSON:
 		data := chooseData(config.BSONData, config.Data)
-		c.BSON(code, data)
+		return c.RenderResult(code, render.BSON{Data: data})
 
 	default:
-		c.AbortWithError(http.StatusNotAcceptable, errors.New("the accepted formats are not offered by the server")) //nolint: errcheck
+		return c.negotiateNotAcceptable()
+	}
+}
+
+// negotiateNotAcceptable produces the historical 406 outcome as an
+// observable result: the chain is aborted and the reason is recorded.
+func (c *Context) negotiateNotAcceptable() RenderResult {
+	err := errors.New("the accepted formats are not offered by the server")
+	c.AbortWithStatus(http.StatusNotAcceptable)
+	_ = c.Error(err)
+	return RenderResult{
+		Outcome: RenderFailure,
+		Code:    http.StatusNotAcceptable,
+		Err:     err,
 	}
 }
 
